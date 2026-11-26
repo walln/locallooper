@@ -1,0 +1,8 @@
+/target
+/models
+*.metallib
+*.air
+.venv
+__pycache__
+*.pyc
+.DS_Store

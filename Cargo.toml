@@ -1,0 +1,28 @@
+[package]
+name = "locallooper"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = "0.2"
+memmap2 = "0.9"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSRange"] }
+objc2-metal = { version = "0.3", features = [
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+    "block2",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
