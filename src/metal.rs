@@ -230,7 +230,35 @@ impl MetalBuffer {
     }
 }
 
+/// In-flight committed Metal command buffer whose completion can be awaited after CPU work.
+pub struct PendingBatch {
+    cmd_buf: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+}
+
+impl PendingBatch {
+    /// Wait for the in-flight command buffer to finish and return hardware GPU elapsed time.
+    pub fn wait(self) -> GpuTiming {
+        self.cmd_buf.waitUntilCompleted();
+        let start = self.cmd_buf.GPUStartTime();
+        let end = self.cmd_buf.GPUEndTime();
+        GpuTiming {
+            gpu_seconds: (end - start).max(0.0),
+        }
+    }
+}
+
 impl CommandBatch {
+    /// End encoding and commit the command buffer asynchronously so host work overlaps GPU execution.
+    pub fn commit_async(mut self) -> PendingBatch {
+        if let Some(enc) = self.encoder.take() {
+            enc.endEncoding();
+        }
+        self.cmd_buf.commit();
+        PendingBatch {
+            cmd_buf: self.cmd_buf,
+        }
+    }
+
     /// Bind the active compute pipeline for subsequent dispatches.
     pub fn set_pipeline(&self, pipeline: &ComputePipeline) {
         self.enc().setComputePipelineState(&pipeline.raw);

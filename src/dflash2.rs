@@ -9,6 +9,7 @@ use std::thread;
 use memmap2::Mmap;
 
 use crate::dspark::SpecDecodeStats;
+use crate::grammar::ToolCallGrammar;
 use crate::json::JsonValue;
 use crate::metal::{CommandBatch, ComputePipeline, MetalBuffer};
 use crate::model::{
@@ -17,6 +18,7 @@ use crate::model::{
 };
 use crate::pld::{LookupAcceptance, LookupAgreement, LookupIndex};
 use crate::sampler::Sampler;
+use crate::vocab::Vocab;
 
 const DFLASH2_SHADER_SRC: &str = include_str!("../shaders/dflash2.metal");
 
@@ -35,9 +37,10 @@ const DFLASH2_TREE_CHILDREN: usize = 4;
 const DFLASH2_TOPK_CHUNKS: usize = (VOCAB_UNPADDED + 511) / 512;
 const VERIFY_BUDGET_PARAMS: usize = 1 + DFLASH2_MAX_DRAFT;
 const VERIFY_BUDGET_MAX_LABELS: usize = 4096;
-const VERIFY_BUDGET_REFIT_CYCLES: u64 = 32;
-const VERIFY_BUDGET_SLOPE_PREC: f64 = 50.0;
-const VERIFY_BUDGET_INTERCEPT_PREC: f64 = 4.0;
+const VERIFY_BUDGET_REFIT_CYCLES: u64 = 24;
+const VERIFY_BUDGET_SLOPE_PREC: f64 = 20.0;
+const VERIFY_BUDGET_INTERCEPT_PREC: f64 = 2.0;
+const TREE_BRANCH_OVERHEAD_MS: f64 = 1.8;
 const DFLASH2_VOCAB_LEADING: usize = 163_840;
 const DFLASH2_VOCAB_TRAILING: usize = 199_984;
 const DFLASH2_VOCAB_RECENT_WINDOW: usize = 64;
@@ -246,8 +249,8 @@ struct VerifyBudget {
 }
 
 impl VerifyBudget {
-    const PRIOR_SLOPE: f32 = 0.7;
-    const PRIOR_INTERCEPTS: [f32; DFLASH2_MAX_DRAFT] = [0.0, -0.35, -0.8, -0.75, -0.75, -0.85, -0.45];
+    const PRIOR_SLOPE: f32 = 0.90;
+    const PRIOR_INTERCEPTS: [f32; DFLASH2_MAX_DRAFT] = [-0.05, -0.20, -0.35, -0.45, -0.50, -0.55, -0.60];
 
     fn new() -> Self {
         Self {
@@ -302,7 +305,11 @@ impl VerifyBudget {
             }
         }
         self.cycles += 1;
-        if self.cycles % VERIFY_BUDGET_REFIT_CYCLES == 0 && !self.labels.is_empty() {
+        if (self.cycles == 6
+            || self.cycles == 14
+            || self.cycles % VERIFY_BUDGET_REFIT_CYCLES == 0)
+            && !self.labels.is_empty()
+        {
             self.refit();
         }
     }
@@ -456,13 +463,13 @@ struct StepCosts {
 
 impl StepCosts {
     const INITIAL_VERIFY_MS: [f64; MAX_VERIFY_TOKENS + 1] = [
-        0.0, 18.5, 31.3, 36.1, 40.9, 48.8, 54.5, 58.9, 63.3, 71.0, 76.8, 82.5, 88.3, 93.5, 98.8,
-        104.0, 109.2,
+        0.0, 18.8, 32.0, 36.7, 41.4, 49.5, 56.5, 60.5, 64.4, 72.2, 78.0, 83.7, 89.4, 94.7, 100.0,
+        105.2, 110.5,
     ];
 
     fn new() -> Self {
         Self {
-            draft_ms: 6.2,
+            draft_ms: 8.2,
             verify_base_ms: Self::INITIAL_VERIFY_MS,
             ctx_ms_per_1k: 0.15,
             passes_times_excess: 0.0,
@@ -510,17 +517,24 @@ impl StepCosts {
         }
     }
 
-    fn choose_tree_rows(&self, estimates: &[f32], draft_ms: f64, pos: usize) -> usize {
-        let max_m = estimates.len().min(MAX_VERIFY_TOKENS);
+    fn choose_tree_rows(&self, tree: &BuiltTree, step_overhead_ms: f64, pos: usize) -> usize {
+        let max_m = tree.estimate.len().min(MAX_VERIFY_TOKENS);
         if max_m <= 1 {
             return 1;
         }
+        let overhead = step_overhead_ms.max(self.draft_ms * 0.5);
         let mut best_m = 1usize;
         let mut expected = 1.0f64;
-        let mut best_rate = expected / (draft_ms + self.verify_ms(1, pos));
+        let mut best_rate = expected / (overhead + self.verify_ms(1, pos));
+        let mut has_branch = false;
         for m in 2..=max_m {
-            expected += (estimates[m - 1] as f64).clamp(0.0, 1.0);
-            let cost = draft_ms + self.verify_ms(m, pos);
+            let row = &tree.rows[m - 1];
+            if row.parent as usize != m - 2 {
+                has_branch = true;
+            }
+            expected += (tree.estimate[m - 1] as f64).clamp(0.0, 1.0);
+            let tree_pen = if has_branch { TREE_BRANCH_OVERHEAD_MS } else { 0.0 };
+            let cost = overhead + self.verify_ms(m, pos) + tree_pen;
             let rate = expected / cost;
             if rate > best_rate {
                 best_rate = rate;
@@ -810,6 +824,37 @@ impl Dflash2Snapshot {
     /// Return host RAM footprint of this compact hidden-window snapshot in bytes.
     pub fn host_bytes(&self) -> usize {
         self.hidden_f16.len() * 2
+    }
+
+    /// Serialize this compact FP16 hidden-window snapshot into `out`.
+    pub fn encode_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.pos as u32).to_le_bytes());
+        out.extend_from_slice(&(self.hidden_f16.len() as u32).to_le_bytes());
+        for &h in &self.hidden_f16 {
+            out.extend_from_slice(&h.to_le_bytes());
+        }
+    }
+
+    /// Deserialize a compact FP16 hidden-window snapshot from `data`.
+    pub fn decode_bytes(data: &[u8]) -> Result<Self, String> {
+        if data.len() < 8 {
+            return Err("truncated DFlash2 snapshot header".to_string());
+        }
+        let pos = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+        let n_u16 = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        let expected_u16 = pos.min(DFLASH2_SWA_WINDOW) * N_EMBD;
+        if n_u16 != expected_u16 || data.len() != 8 + n_u16 * 2 {
+            return Err(format!(
+                "corrupt DFlash2 snapshot size (n_u16={n_u16}, expected={expected_u16}, bytes={})",
+                data.len()
+            ));
+        }
+        let mut hidden_f16 = Vec::with_capacity(n_u16);
+        for i in 0..n_u16 {
+            let off = 8 + i * 2;
+            hidden_f16.push(u16::from_le_bytes([data[off], data[off + 1]]));
+        }
+        Ok(Self { pos, hidden_f16 })
     }
 }
 
@@ -1493,17 +1538,22 @@ impl Dflash2Model {
         n_keep: usize,
         tap_stride: usize,
     ) -> Result<f64, String> {
-        self.inject_context_inner(target, pos0, n_keep, tap_stride, false)
+        let batch = target.metal_ctx().begin_batch()?;
+        self.encode_inject_context_inner(&batch, target, pos0, n_keep, tap_stride, false);
+        let timing = batch.commit_and_wait();
+        self.finish_inject_context(pos0, n_keep);
+        Ok(timing.gpu_seconds)
     }
 
-    /// Project and store committed target taps along arbitrary tree `path_rows` into DFlash2 KV cache.
-    pub fn inject_context_path(
+    /// Encode target-tap injection along `path_rows` onto an existing `CommandBatch` (pair with `finish_inject_context`).
+    fn encode_inject_context_path(
         &mut self,
+        batch: &CommandBatch,
         target: &InklingModel,
         pos0: usize,
         path_rows: &[usize],
         tap_stride: usize,
-    ) -> Result<f64, String> {
+    ) {
         let n_keep = path_rows.len();
         assert!((1..=MAX_VERIFY_TOKENS).contains(&n_keep) && n_keep <= tap_stride);
         let is_linear = path_rows.iter().enumerate().all(|(i, &r)| i == r);
@@ -1513,19 +1563,19 @@ impl Dflash2Model {
                 dst[i] = r as u32;
             }
         }
-        self.inject_context_inner(target, pos0, n_keep, tap_stride, !is_linear)
+        self.encode_inject_context_inner(batch, target, pos0, n_keep, tap_stride, !is_linear);
     }
 
-    fn inject_context_inner(
-        &mut self,
+    fn encode_inject_context_inner(
+        &self,
+        batch: &CommandBatch,
         target: &InklingModel,
         pos0: usize,
         n_keep: usize,
         tap_stride: usize,
         use_path: bool,
-    ) -> Result<f64, String> {
+    ) {
         assert!((1..=PREFILL_CHUNK).contains(&n_keep) && n_keep <= tap_stride);
-        let batch = target.metal_ctx().begin_batch()?;
         let kv_dim = N_HEAD_KV * HEAD_DIM;
 
         let concat_p = Dflash2ConcatParams {
@@ -1542,7 +1592,7 @@ impl Dflash2Model {
         batch.dispatch((((4 * N_EMBD / 4) + 63) / 64, n_keep, 1), (64, 1, 1));
 
         self.encode_af4_matmul(
-            &batch,
+            batch,
             self.fc,
             &self.ctx_concat,
             0,
@@ -1551,13 +1601,13 @@ impl Dflash2Model {
             N_EMBD,
             4 * N_EMBD,
         );
-        self.encode_rms_norm(&batch, target, &self.ctx_hidden, 0, self.hidden_norm, &self.ctx_hidden, n_keep);
+        self.encode_rms_norm(batch, target, &self.ctx_hidden, 0, self.hidden_norm, &self.ctx_hidden, n_keep);
 
         for il in 0..DFLASH2_LAYERS {
             let layer = &self.layers[il];
             let slot = &self.kv_slots[il];
-            self.encode_af4_matmul(&batch, layer.wk, &self.ctx_hidden, 0, &self.ctx_k_raw, n_keep, kv_dim, N_EMBD);
-            self.encode_af4_matmul(&batch, layer.wv, &self.ctx_hidden, 0, &self.ctx_v_raw, n_keep, kv_dim, N_EMBD);
+            self.encode_af4_matmul(batch, layer.wk, &self.ctx_hidden, 0, &self.ctx_k_raw, n_keep, kv_dim, N_EMBD);
+            self.encode_af4_matmul(batch, layer.wv, &self.ctx_hidden, 0, &self.ctx_v_raw, n_keep, kv_dim, N_EMBD);
 
             let kv_p = Dflash2CtxKvParams {
                 pos0: pos0 as u32,
@@ -1575,8 +1625,9 @@ impl Dflash2Model {
             batch.set_buffer(5, &self.kv_buf, slot.v_offset);
             batch.dispatch((N_HEAD_KV, n_keep, 1), (64, 1, 1));
         }
+    }
 
-        let timing = batch.commit_and_wait();
+    fn finish_inject_context(&mut self, pos0: usize, n_keep: usize) {
         let hid = self.ctx_hidden.as_slice::<f32>();
         for t in 0..n_keep {
             let ring_slot = (pos0 + t) & (DFLASH2_SWA_WINDOW - 1);
@@ -1586,7 +1637,6 @@ impl Dflash2Model {
                 *o = f32_to_f16(v);
             }
         }
-        Ok(timing.gpu_seconds)
     }
 
     /// Draft `k_draft` (`1..=7`) continuation tokens (greedy when `temperature <= 0.0`, else stochastic).
@@ -1818,17 +1868,17 @@ impl Dflash2Model {
         batch.dispatch((1, k_draft, 1), (256, 1, 1));
     }
 
-    fn draft_block_lattice_vocab(
-        &mut self,
+    fn encode_draft_block_lattice_vocab(
+        &self,
+        batch: &CommandBatch,
         target: &InklingModel,
         pos0: usize,
         anchor_tok: u32,
         k_draft: usize,
         vocab: DraftVocabRange,
-    ) -> Result<f64, String> {
+    ) {
         assert!((1..=DFLASH2_MAX_DRAFT).contains(&k_draft));
-        let batch = target.metal_ctx().begin_batch()?;
-        self.encode_draft_candidates(&batch, target, pos0, anchor_tok, k_draft, vocab);
+        self.encode_draft_candidates(batch, target, pos0, anchor_tok, k_draft, vocab);
 
         let lat_p = Dflash2LatticeParams {
             k_draft: k_draft as u32,
@@ -1844,7 +1894,18 @@ impl Dflash2Model {
         batch.set_buffer(5, &self.st_buf, self.succ_codebook);
         batch.set_buffer(6, &self.lattice_probs, 0);
         batch.dispatch((DFLASH2_SEL_TOP_K, k_draft, 1), (128, 1, 1));
+    }
 
+    fn draft_block_lattice_vocab(
+        &mut self,
+        target: &InklingModel,
+        pos0: usize,
+        anchor_tok: u32,
+        k_draft: usize,
+        vocab: DraftVocabRange,
+    ) -> Result<f64, String> {
+        let batch = target.metal_ctx().begin_batch()?;
+        self.encode_draft_block_lattice_vocab(&batch, target, pos0, anchor_tok, k_draft, vocab);
         let timing = batch.commit_and_wait();
         Ok(timing.gpu_seconds)
     }
@@ -2117,6 +2178,38 @@ impl Dflash2Model {
         k_max: usize,
         p_stop: f32,
         use_pld: bool,
+        on_token: F,
+    ) -> Result<SpecDecodeStats, String>
+    where
+        F: FnMut(u32) -> Result<bool, String>,
+    {
+        self.generate_greedy_stream_constrained(
+            target,
+            prompt_history,
+            first_tok,
+            n_gen,
+            k_max,
+            p_stop,
+            use_pld,
+            None,
+            None,
+            on_token,
+        )
+    }
+
+    /// Stream greedy tokens with optional JSON-Schema tool-call grammar enforcement inside tool payloads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_greedy_stream_constrained<F>(
+        &mut self,
+        target: &mut InklingModel,
+        prompt_history: &[u32],
+        first_tok: u32,
+        n_gen: usize,
+        k_max: usize,
+        p_stop: f32,
+        use_pld: bool,
+        vocab: Option<&Vocab>,
+        mut grammar: Option<&mut ToolCallGrammar>,
         mut on_token: F,
     ) -> Result<SpecDecodeStats, String>
     where
@@ -2135,6 +2228,9 @@ impl Dflash2Model {
             lookup.append(&history);
         }
 
+        if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+            g.observe_token(v, first_tok);
+        }
         let mut produced = 1usize;
         if !on_token(first_tok)? {
             stats.tokens_generated = produced;
@@ -2142,6 +2238,7 @@ impl Dflash2Model {
         }
         let mut cur_tok = first_tok;
         let dynamic_budget = p_stop > 0.0;
+        let mut prefetched: Option<(usize, f64)> = None;
 
         while produced < n_gen {
             let remaining = n_gen - produced;
@@ -2151,7 +2248,14 @@ impl Dflash2Model {
             let k_run = k_max.min(DFLASH2_MAX_DRAFT).min(max_depth);
 
             if max_depth == 0 || k_run == 0 {
-                let (next_tok, tgt_s) = target.forward_token_capture(cur_tok, true)?;
+                prefetched = None;
+                let (mut next_tok, tgt_s) = target.forward_token_capture(cur_tok, true)?;
+                if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+                    if g.is_active() && !g.accepts_token(v, next_tok) {
+                        next_tok = g.select_valid_greedy(v, target.logits());
+                    }
+                    g.observe_token(v, next_tok);
+                }
                 stats.target_gpu_s += tgt_s;
                 stats.single_calls += 1;
                 self.step_costs.observe_verify(1, pos0, tgt_s);
@@ -2208,6 +2312,7 @@ impl Dflash2Model {
             };
 
             if let Some(m_pld) = pure_pld_m {
+                prefetched = None;
                 let k_pld = m_pld - 1;
                 let mut tokens = Vec::with_capacity(m_pld);
                 tokens.push(cur_tok);
@@ -2218,19 +2323,27 @@ impl Dflash2Model {
                 stats.verify_calls += 1;
                 stats.total_drafted += k_pld;
 
+                let v_logits = target.verify_logits();
                 let mut n_accepted = 0usize;
-                while n_accepted < k_pld && preds[n_accepted] == chain_owned[n_accepted] {
-                    n_accepted += 1;
-                }
+                let bonus_tok = loop {
+                    let mut pred = preds[n_accepted];
+                    if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+                        if g.is_active() && !g.accepts_token(v, pred) {
+                            let row = &v_logits[n_accepted * VOCAB_UNPADDED..(n_accepted + 1) * VOCAB_UNPADDED];
+                            pred = g.select_valid_greedy(v, row);
+                        }
+                        g.observe_token(v, pred);
+                    }
+                    if n_accepted < k_pld && pred == chain_owned[n_accepted] {
+                        n_accepted += 1;
+                    } else {
+                        break pred;
+                    }
+                };
                 stats.total_accepted += n_accepted;
                 stats.pld_calls += 1;
                 stats.pld_accepted += n_accepted;
-                let agreements = vec![LookupAgreement::Unknown; k_pld];
-                self.lookup_acc
-                    .observe(false, match_len, &agreements, n_accepted);
-                self.step_costs.observe_verify(m_pld, pos0, tgt_s);
 
-                let bonus_tok = preds[n_accepted];
                 let mut path_rows: Vec<usize> = (0..=n_accepted).collect();
                 let mut stopped = false;
                 let mut actual_keep = 0usize;
@@ -2254,9 +2367,18 @@ impl Dflash2Model {
                     }
                 }
                 path_rows.truncate(actual_keep);
-                target.commit_verify_tree(m_pld, &path_rows);
                 if actual_keep > 0 {
-                    stats.inject_gpu_s += self.inject_context_path(target, pos0, &path_rows, m_pld)?;
+                    let batch = target.metal_ctx().begin_batch()?;
+                    target.encode_commit_verify_tree(&batch, m_pld, &path_rows);
+                    self.encode_inject_context_path(&batch, target, pos0, &path_rows, m_pld);
+                    let pending = batch.commit_async();
+                    let agreements = vec![LookupAgreement::Unknown; k_pld];
+                    self.lookup_acc
+                        .observe(false, match_len, &agreements, n_accepted);
+                    self.step_costs.observe_verify(m_pld, pos0, tgt_s);
+                    stats.inject_gpu_s += pending.wait().gpu_seconds;
+                    target.finish_commit_verify_tree(m_pld, actual_keep);
+                    self.finish_inject_context(pos0, actual_keep);
                 }
                 if stopped {
                     break;
@@ -2265,10 +2387,15 @@ impl Dflash2Model {
                 continue;
             }
 
-            let vocab = DraftVocabRange::select(&history, cur_tok);
-            let dft_s = self.draft_block_lattice_vocab(target, pos0, cur_tok, k_run, vocab)?;
-            stats.draft_gpu_s += dft_s;
-            self.step_costs.observe_draft(dft_s);
+            let dft_s = if let Some((_, pf_s)) = prefetched.take().filter(|&(pf_k, _)| pf_k == k_run) {
+                pf_s
+            } else {
+                let vocab_r = DraftVocabRange::select(&history, cur_tok);
+                let s = self.draft_block_lattice_vocab(target, pos0, cur_tok, k_run, vocab_r)?;
+                stats.draft_gpu_s += s;
+                self.step_costs.observe_draft(s);
+                s
+            };
 
             let cand_copy = self.cand_ids.as_slice::<u32>()[..k_run * DFLASH2_SEL_TOP_K].to_vec();
             let lat_copy = self.lattice_probs.as_slice::<f32>()
@@ -2293,13 +2420,19 @@ impl Dflash2Model {
             );
             let m = if dynamic_budget {
                 self.step_costs
-                    .choose_tree_rows(&tree.estimate, dft_s * 1e3, pos0)
+                    .choose_tree_rows(&tree, dft_s * 1e3, pos0)
             } else {
                 tree.rows.len()
             };
 
             if m <= 1 {
-                let (next_tok, tgt_s) = target.forward_token_capture(cur_tok, true)?;
+                let (mut next_tok, tgt_s) = target.forward_token_capture(cur_tok, true)?;
+                if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+                    if g.is_active() && !g.accepts_token(v, next_tok) {
+                        next_tok = g.select_valid_greedy(v, target.logits());
+                    }
+                    g.observe_token(v, next_tok);
+                }
                 stats.target_gpu_s += tgt_s;
                 stats.single_calls += 1;
                 self.step_costs.observe_verify(1, pos0, tgt_s);
@@ -2322,13 +2455,21 @@ impl Dflash2Model {
             stats.verify_calls += 1;
             stats.total_drafted += m - 1;
 
+            let v_logits = target.verify_logits();
             let mut path_rows = Vec::with_capacity(m);
             let mut accepted_tokens = Vec::with_capacity(m);
             let mut selections = Vec::with_capacity(m);
             let mut cur_row = 0usize;
             loop {
                 path_rows.push(cur_row);
-                let pred = preds[cur_row];
+                let mut pred = preds[cur_row];
+                if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+                    if g.is_active() && !g.accepts_token(v, pred) {
+                        let row = &v_logits[cur_row * VOCAB_UNPADDED..(cur_row + 1) * VOCAB_UNPADDED];
+                        pred = g.select_valid_greedy(v, row);
+                    }
+                    g.observe_token(v, pred);
+                }
                 selections.push(pred);
                 if let Some(child_row) = ((cur_row + 1)..m).find(|&r| {
                     tree.rows[r].parent as usize == cur_row && tree.tokens[r] == pred
@@ -2342,36 +2483,6 @@ impl Dflash2Model {
             let bonus_tok = *selections.last().unwrap();
             let n_accepted = accepted_tokens.len();
             stats.total_accepted += n_accepted;
-
-            self.verify_budget.observe_tree(&tree, &selections);
-            self.step_costs.observe_verify(m, pos0, tgt_s);
-
-            if !chain_owned.is_empty() {
-                let mut verified_agreements = Vec::new();
-                let mut chain_accepted = 0usize;
-                let mut crow = 0usize;
-                for (d, &ctok) in chain_owned.iter().enumerate() {
-                    if let Some(next_r) = ((crow + 1)..m).find(|&r| {
-                        tree.rows[r].parent as usize == crow && tree.tokens[r] == ctok
-                    }) {
-                        verified_agreements.push(chain_token_agreement(&cand_copy, k_run, d, ctok));
-                        if d < selections.len() && selections[d] == ctok {
-                            chain_accepted += 1;
-                            crow = next_r;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                if !verified_agreements.is_empty() {
-                    stats.pld_calls += 1;
-                    stats.pld_accepted += chain_accepted;
-                    self.lookup_acc
-                        .observe(false, match_len, &verified_agreements, chain_accepted);
-                }
-            }
 
             let mut stopped = false;
             let mut actual_keep = 0usize;
@@ -2403,9 +2514,81 @@ impl Dflash2Model {
                 }
             }
             path_rows.truncate(actual_keep);
-            target.commit_verify_tree(m, &path_rows);
+
+            let next_pos0 = pos0 + actual_keep;
+            let next_remaining = n_gen.saturating_sub(produced);
+            let next_max_rows = target.max_ctx().saturating_sub(next_pos0).min(MAX_VERIFY_TOKENS);
+            let next_max_depth = next_remaining
+                .saturating_sub(1)
+                .min(next_max_rows.saturating_sub(1));
+            let next_k_run = k_max.min(DFLASH2_MAX_DRAFT).min(next_max_depth);
+            let next_maybe_pld = use_pld
+                && dynamic_budget
+                && lookup.last_match().length >= 6
+                && lookup.proposals(next_max_depth).len() >= 4;
+            let do_prefetch = !stopped
+                && produced < n_gen
+                && actual_keep > 0
+                && next_k_run > 0
+                && !next_maybe_pld;
+
             if actual_keep > 0 {
-                stats.inject_gpu_s += self.inject_context_path(target, pos0, &path_rows, m)?;
+                let batch = target.metal_ctx().begin_batch()?;
+                target.encode_commit_verify_tree(&batch, m, &path_rows);
+                self.encode_inject_context_path(&batch, target, pos0, &path_rows, m);
+                if do_prefetch {
+                    let next_vocab = DraftVocabRange::select(&history, bonus_tok);
+                    self.encode_draft_block_lattice_vocab(
+                        &batch,
+                        target,
+                        next_pos0,
+                        bonus_tok,
+                        next_k_run,
+                        next_vocab,
+                    );
+                }
+                let pending = batch.commit_async();
+
+                self.verify_budget.observe_tree(&tree, &selections);
+                self.step_costs.observe_verify(m, pos0, tgt_s);
+                if !chain_owned.is_empty() {
+                    let mut verified_agreements = Vec::new();
+                    let mut chain_accepted = 0usize;
+                    let mut crow = 0usize;
+                    for (d, &ctok) in chain_owned.iter().enumerate() {
+                        if let Some(next_r) = ((crow + 1)..m).find(|&r| {
+                            tree.rows[r].parent as usize == crow && tree.tokens[r] == ctok
+                        }) {
+                            verified_agreements
+                                .push(chain_token_agreement(&cand_copy, k_run, d, ctok));
+                            if d < selections.len() && selections[d] == ctok {
+                                chain_accepted += 1;
+                                crow = next_r;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if !verified_agreements.is_empty() {
+                        stats.pld_calls += 1;
+                        stats.pld_accepted += chain_accepted;
+                        self.lookup_acc
+                            .observe(false, match_len, &verified_agreements, chain_accepted);
+                    }
+                }
+
+                let fused_s = pending.wait().gpu_seconds;
+                target.finish_commit_verify_tree(m, actual_keep);
+                self.finish_inject_context(pos0, actual_keep);
+                if do_prefetch {
+                    stats.draft_gpu_s += fused_s;
+                    self.step_costs.observe_draft(fused_s);
+                    prefetched = Some((next_k_run, fused_s));
+                } else {
+                    stats.inject_gpu_s += fused_s;
+                }
             }
             if stopped {
                 break;
@@ -2426,6 +2609,34 @@ impl Dflash2Model {
         first_tok: u32,
         n_gen: usize,
         k_max: usize,
+        on_token: F,
+    ) -> Result<SpecDecodeStats, String>
+    where
+        F: FnMut(u32) -> Result<bool, String>,
+    {
+        self.generate_sampled_stream_constrained(
+            target,
+            sampler,
+            first_tok,
+            n_gen,
+            k_max,
+            None,
+            None,
+            on_token,
+        )
+    }
+
+    /// Stream stochastic speculative decoding with optional JSON-Schema tool-call grammar enforcement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_sampled_stream_constrained<F>(
+        &mut self,
+        target: &mut InklingModel,
+        sampler: &mut Sampler,
+        first_tok: u32,
+        n_gen: usize,
+        k_max: usize,
+        vocab: Option<&Vocab>,
+        mut grammar: Option<&mut ToolCallGrammar>,
         mut on_token: F,
     ) -> Result<SpecDecodeStats, String>
     where
@@ -2434,6 +2645,9 @@ impl Dflash2Model {
         let mut stats = SpecDecodeStats::default();
         if n_gen == 0 {
             return Ok(stats);
+        }
+        if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+            g.observe_token(v, first_tok);
         }
         let mut produced = 1usize;
         if !on_token(first_tok)? {
@@ -2455,7 +2669,19 @@ impl Dflash2Model {
                 stats.target_gpu_s += tgt_s;
                 stats.single_calls += 1;
                 stats.inject_gpu_s += self.inject_context(target, pos0, 1, 1)?;
-                let next_tok = sampler.sample(target.logits());
+                let next_tok = match (vocab, grammar.as_deref_mut()) {
+                    (Some(v), Some(g)) if g.is_active() => {
+                        let t = g.select_valid_sampled(v, target.logits(), sampler);
+                        g.observe_token(v, t);
+                        t
+                    }
+                    (Some(v), Some(g)) => {
+                        let t = sampler.sample(target.logits());
+                        g.observe_token(v, t);
+                        t
+                    }
+                    _ => sampler.sample(target.logits()),
+                };
                 recent.push(next_tok);
                 produced += 1;
                 if !on_token(next_tok)? {
@@ -2470,9 +2696,9 @@ impl Dflash2Model {
             for u in &mut draft_u[..k_run] {
                 *u = sampler.next_uniform();
             }
-            let vocab = DraftVocabRange::select(&recent, cur_tok);
+            let vocab_r = DraftVocabRange::select(&recent, cur_tok);
             let (cand_toks, _, dft_s) =
-                self.draft_block_sampled_vocab(target, pos0, cur_tok, k_run, temp, &draft_u, vocab)?;
+                self.draft_block_sampled_vocab(target, pos0, cur_tok, k_run, temp, &draft_u, vocab_r)?;
             stats.draft_gpu_s += dft_s;
 
             let (cids_all, q_all) = self.last_candidates(k_run);
@@ -2496,8 +2722,16 @@ impl Dflash2Model {
 
             for step in 0..k_run {
                 let row = &v_logits[step * VOCAB_UNPADDED..(step + 1) * VOCAB_UNPADDED];
-                sampler.filtered_probs_into(row, &mut target_probs);
                 let dt = cand_toks[step];
+                if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+                    if g.is_active() && !g.accepts_token(v, dt) {
+                        bonus_tok = g.select_valid_sampled(v, row, sampler);
+                        g.observe_token(v, bonus_tok);
+                        rejected = true;
+                        break;
+                    }
+                }
+                sampler.filtered_probs_into(row, &mut target_probs);
                 let p_x = target_probs[dt as usize];
                 let row_cids = &cids_copy[step * DFLASH2_SEL_TOP_K..(step + 1) * DFLASH2_SEL_TOP_K];
                 let row_q = &q_copy[step * DFLASH2_SEL_TOP_K..(step + 1) * DFLASH2_SEL_TOP_K];
@@ -2513,8 +2747,19 @@ impl Dflash2Model {
                     (p_x / q_x).min(1.0)
                 };
                 if sampler.next_uniform() < accept_p {
+                    if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+                        g.observe_token(v, dt);
+                    }
                     n_accepted += 1;
                 } else {
+                    if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+                        if g.is_active() {
+                            bonus_tok = g.select_valid_sampled(v, row, sampler);
+                            g.observe_token(v, bonus_tok);
+                            rejected = true;
+                            break;
+                        }
+                    }
                     for (&cid, &qv) in row_cids.iter().zip(row_q.iter()) {
                         let idx = cid as usize;
                         if idx < VOCAB_UNPADDED {
@@ -2522,13 +2767,28 @@ impl Dflash2Model {
                         }
                     }
                     bonus_tok = sampler.sample_from_weights(&target_probs);
+                    if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+                        g.observe_token(v, bonus_tok);
+                    }
                     rejected = true;
                     break;
                 }
             }
             if !rejected {
                 let bonus_row = &v_logits[k_run * VOCAB_UNPADDED..(k_run + 1) * VOCAB_UNPADDED];
-                bonus_tok = sampler.sample(bonus_row);
+                bonus_tok = match (vocab, grammar.as_deref_mut()) {
+                    (Some(v), Some(g)) if g.is_active() => {
+                        let t = g.select_valid_sampled(v, bonus_row, sampler);
+                        g.observe_token(v, t);
+                        t
+                    }
+                    (Some(v), Some(g)) => {
+                        let t = sampler.sample(bonus_row);
+                        g.observe_token(v, t);
+                        t
+                    }
+                    _ => sampler.sample(bonus_row),
+                };
             }
             stats.total_accepted += n_accepted;
 
@@ -2556,9 +2816,17 @@ impl Dflash2Model {
                     }
                 }
             }
-            target.commit_verify(m, actual_keep);
             if actual_keep > 0 {
-                stats.inject_gpu_s += self.inject_context(target, pos0, actual_keep, m)?;
+                let mut lin_path = [0usize; MAX_VERIFY_TOKENS];
+                for (i, slot) in lin_path.iter_mut().take(actual_keep).enumerate() {
+                    *slot = i;
+                }
+                let batch = target.metal_ctx().begin_batch()?;
+                target.encode_commit_verify_tree(&batch, m, &lin_path[..actual_keep]);
+                self.encode_inject_context_inner(&batch, target, pos0, actual_keep, m, false);
+                stats.inject_gpu_s += batch.commit_and_wait().gpu_seconds;
+                target.finish_commit_verify_tree(m, actual_keep);
+                self.finish_inject_context(pos0, actual_keep);
             }
             if stopped {
                 break;

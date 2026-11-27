@@ -30,7 +30,7 @@ pub const RMS_EPS: f32 = 1.0e-6;
 pub const LOGIT_SOFTCAP: f32 = 30.0;
 pub const ARGMAX_PARTIALS: usize = (VOCAB_UNPADDED + 255) / 256;
 pub const MAX_ATTN_SPLITS: usize = 16;
-pub const PREFILL_CHUNK: usize = 128;
+pub const PREFILL_CHUNK: usize = 512;
 pub const MAX_VERIFY_TOKENS: usize = 16;
 pub const N_DSPARK_TAPS: usize = 4;
 pub const KV_PAGE_TOKENS: usize = 32;
@@ -795,12 +795,17 @@ struct Pipelines {
     attn_prep_batch_turbo: ComputePipeline,
     attn_prefill_f16: ComputePipeline,
     attn_prefill_turbo: ComputePipeline,
+    attn_prefill_tiled_f16: ComputePipeline,
+    attn_prefill_tiled_turbo: ComputePipeline,
     router_batch: ComputePipeline,
     moe_topk8_batch: ComputePipeline,
     moe_build_buckets: ComputePipeline,
     moe_iq2_grouped: ComputePipeline,
+    moe_iq2_prefill_mma: ComputePipeline,
     moe_q2_grouped: ComputePipeline,
+    moe_q2_prefill_mma: ComputePipeline,
     moe_iq4_grouped: ComputePipeline,
+    moe_iq4_prefill_mma: ComputePipeline,
     moe_reduce_batch: ComputePipeline,
     vec_add_batch: ComputePipeline,
 }
@@ -1094,12 +1099,17 @@ impl InklingModel {
             attn_prep_batch_turbo: ctx.pipeline("attn_prep_batch_turbo")?,
             attn_prefill_f16: ctx.pipeline("inkling_attn_prefill_f16")?,
             attn_prefill_turbo: ctx.pipeline("inkling_attn_prefill_turbo")?,
+            attn_prefill_tiled_f16: ctx.pipeline("inkling_attn_prefill_tiled_f16")?,
+            attn_prefill_tiled_turbo: ctx.pipeline("inkling_attn_prefill_tiled_turbo")?,
             router_batch: ctx.pipeline("gemm_f32_router_batch")?,
             moe_topk8_batch: ctx.pipeline("moe_topk8_batch")?,
             moe_build_buckets: ctx.pipeline("moe_build_buckets")?,
             moe_iq2_grouped: ctx.pipeline("moe_iq2_xxs_situ_grouped")?,
+            moe_iq2_prefill_mma: ctx.pipeline("moe_iq2_xxs_situ_prefill_mma")?,
             moe_q2_grouped: ctx.pipeline("moe_q2_0_down_grouped")?,
+            moe_q2_prefill_mma: ctx.pipeline("moe_q2_0_down_prefill_mma")?,
             moe_iq4_grouped: ctx.pipeline("moe_iq4_nl_down_grouped")?,
+            moe_iq4_prefill_mma: ctx.pipeline("moe_iq4_nl_down_prefill_mma")?,
             moe_reduce_batch: ctx.pipeline("moe_reduce_batch_f32")?,
             vec_add_batch: ctx.pipeline("vec_add_batch_f32")?,
         };
@@ -1246,7 +1256,8 @@ impl InklingModel {
         let conv_tape = ctx.alloc_shared(MAX_VERIFY_TOKENS * N_CACHE_SLOTS * CONV_CHANNELS_PER_SLOT * 4)?;
         let tree_rows = ctx.alloc_shared(MAX_VERIFY_TOKENS * std::mem::size_of::<TreeRow>())?;
         let commit_path_buf = ctx.alloc_shared(MAX_VERIFY_TOKENS * 4)?;
-        let target_taps = ctx.alloc_shared(N_DSPARK_TAPS * PREFILL_CHUNK * N_EMBD * 4)?;
+        let c = if budget_mib.is_some() { MAX_VERIFY_TOKENS } else { PREFILL_CHUNK };
+        let target_taps = ctx.alloc_shared(N_DSPARK_TAPS * c * N_EMBD * 4)?;
         let verify_logits = ctx.alloc_shared(MAX_VERIFY_TOKENS * VOCAB_UNPADDED * 4)?;
         let verify_argmax_val = ctx.alloc_shared(MAX_VERIFY_TOKENS * ARGMAX_PARTIALS * 4)?;
         let verify_argmax_idx = ctx.alloc_shared(MAX_VERIFY_TOKENS * ARGMAX_PARTIALS * 4)?;
@@ -1295,7 +1306,6 @@ impl InklingModel {
             out_max_logit: ctx.alloc_shared(4)?,
         };
 
-        let c = PREFILL_CHUNK;
         let prefill = PrefillScratch {
             token_ids: ctx.alloc_shared(c * 4)?,
             cur: ctx.alloc_shared(c * N_EMBD * 4)?,
@@ -1468,6 +1478,144 @@ impl InklingModel {
     /// Decrement global KV page reference counts held by an evicted `TargetSnapshot`.
     pub fn release_snapshot(&mut self, snap: TargetSnapshot) {
         self.kv_pool.release_pages(&snap.global_pages);
+    }
+
+    /// Return `(k_page_bytes, v_page_bytes, vs_page_bytes)` for one 32-token global KV pool page.
+    pub fn kv_page_byte_sizes(&self) -> (usize, usize, usize) {
+        (
+            self.kv_pool.k_page_bytes,
+            self.kv_pool.v_page_bytes,
+            self.kv_pool.vs_page_bytes,
+        )
+    }
+
+    /// Return `(conv_bytes, swa_slots_count, swa_bytes_per_half, n_global_pages)` metadata for a snapshot.
+    pub fn snapshot_layout_info(&self, snap: &TargetSnapshot) -> (usize, usize, usize, usize) {
+        let swa_half = snap.swa_slots.first().map(|(k, _)| k.len()).unwrap_or(0);
+        (
+            snap.conv_state_i8.len(),
+            snap.swa_slots.len(),
+            swa_half,
+            snap.global_pages.len(),
+        )
+    }
+
+    /// Append the full serialized bytes of `snap` (INT8 conv, valid SWA rows, and active global KV pages) to `out`.
+    pub fn encode_snapshot_payload(&self, snap: &TargetSnapshot, out: &mut Vec<u8>) {
+        out.extend_from_slice(&snap.conv_state_i8);
+        for (kb, vb) in &snap.swa_slots {
+            out.extend_from_slice(kb);
+            out.extend_from_slice(vb);
+        }
+        let kb = self.kv_pool.k_page_bytes;
+        let vb = self.kv_pool.v_page_bytes;
+        let sb = self.kv_pool.vs_page_bytes;
+        let k_src = self.kv_pool.k_buf.as_slice::<u8>();
+        let v_src = self.kv_pool.v_buf.as_slice::<u8>();
+        let vs_src = self.kv_pool.v_scale_buf.as_slice::<u8>();
+        for &p in &snap.global_pages {
+            let idx = p as usize;
+            out.extend_from_slice(&k_src[idx * kb..(idx + 1) * kb]);
+            out.extend_from_slice(&v_src[idx * vb..(idx + 1) * vb]);
+            if self.kv_pool.is_turbo {
+                out.extend_from_slice(&vs_src[idx * sb..(idx + 1) * sb]);
+            }
+        }
+    }
+
+    /// Reconstruct a `TargetSnapshot` from disk payload bytes, allocating fresh pool pages for global KV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_snapshot_payload(
+        &mut self,
+        pos: usize,
+        conv_bytes: usize,
+        swa_slots_count: usize,
+        swa_half_bytes: usize,
+        n_global_pages: usize,
+        data: &[u8],
+    ) -> Result<(TargetSnapshot, usize), String> {
+        let expected_conv = (N_CACHE_SLOTS * CONV_CHANNELS_PER_SLOT * CONV_TAPS_STORED / 32) * 34;
+        if conv_bytes != expected_conv {
+            return Err(format!(
+                "conv payload size mismatch ({conv_bytes} != {expected_conv})"
+            ));
+        }
+        let expected_swa_slots = self.kv_slots.iter().filter(|s| s.is_swa).count();
+        let expected_swa_half = N_HEAD_KV * pos.min(SWA_WINDOW) * HEAD_DIM * 2;
+        if swa_slots_count != expected_swa_slots || swa_half_bytes != expected_swa_half {
+            return Err(format!(
+                "SWA layout mismatch ({swa_slots_count}x{swa_half_bytes} != {expected_swa_slots}x{expected_swa_half})"
+            ));
+        }
+        let expected_pages = (pos + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
+        if n_global_pages != expected_pages {
+            return Err(format!(
+                "global page count mismatch ({n_global_pages} != {expected_pages})"
+            ));
+        }
+        let kb = self.kv_pool.k_page_bytes;
+        let vb = self.kv_pool.v_page_bytes;
+        let sb = if self.kv_pool.is_turbo {
+            self.kv_pool.vs_page_bytes
+        } else {
+            0
+        };
+        let total_needed = conv_bytes
+            + swa_slots_count * 2 * swa_half_bytes
+            + n_global_pages * (kb + vb + sb);
+        if data.len() < total_needed {
+            return Err(format!(
+                "truncated snapshot payload ({} < {total_needed} bytes)",
+                data.len()
+            ));
+        }
+
+        let mut cursor = 0usize;
+        let conv_state_i8 = data[cursor..cursor + conv_bytes].to_vec();
+        cursor += conv_bytes;
+
+        let mut swa_slots = Vec::with_capacity(swa_slots_count);
+        for _ in 0..swa_slots_count {
+            let k_vec = data[cursor..cursor + swa_half_bytes].to_vec();
+            cursor += swa_half_bytes;
+            let v_vec = data[cursor..cursor + swa_half_bytes].to_vec();
+            cursor += swa_half_bytes;
+            swa_slots.push((k_vec, v_vec));
+        }
+
+        let mut global_pages = Vec::with_capacity(n_global_pages);
+        for _ in 0..n_global_pages {
+            let p = match self.kv_pool.alloc_page(&self.ctx) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.kv_pool.release_pages(&global_pages);
+                    return Err(e);
+                }
+            };
+            let idx = p as usize;
+            self.kv_pool.k_buf.as_mut_slice::<u8>()[idx * kb..(idx + 1) * kb]
+                .copy_from_slice(&data[cursor..cursor + kb]);
+            cursor += kb;
+            self.kv_pool.v_buf.as_mut_slice::<u8>()[idx * vb..(idx + 1) * vb]
+                .copy_from_slice(&data[cursor..cursor + vb]);
+            cursor += vb;
+            if self.kv_pool.is_turbo {
+                self.kv_pool.v_scale_buf.as_mut_slice::<u8>()[idx * sb..(idx + 1) * sb]
+                    .copy_from_slice(&data[cursor..cursor + sb]);
+                cursor += sb;
+            }
+            global_pages.push(p);
+        }
+
+        Ok((
+            TargetSnapshot {
+                pos,
+                conv_state_i8,
+                swa_slots,
+                global_pages,
+            },
+            cursor,
+        ))
     }
 
     /// Return the active Metal device name.
@@ -2049,8 +2197,13 @@ impl InklingModel {
         self.commit_verify_tree(m, &path[..n_keep]);
     }
 
-    /// Commit an accepted tree path `path_rows` (`path_rows[0] == 0`, strictly increasing) after `forward_verify_tree`.
-    pub fn commit_verify_tree(&mut self, m: usize, path_rows: &[usize]) {
+    /// Encode conv-state and optional KV-path compaction for an accepted tree path onto an existing `CommandBatch`.
+    pub fn encode_commit_verify_tree(
+        &mut self,
+        batch: &CommandBatch,
+        m: usize,
+        path_rows: &[usize],
+    ) {
         let n_keep = path_rows.len();
         assert!((1..=m).contains(&n_keep) && m <= MAX_VERIFY_TOKENS && path_rows[0] == 0);
         let pos0 = self.pos;
@@ -2063,7 +2216,6 @@ impl InklingModel {
             }
         }
 
-        let batch = self.ctx.begin_batch().expect("commit_verify_tree batch");
         let total_channels = N_CACHE_SLOTS * CONV_CHANNELS_PER_SLOT;
         let conv_p = Conv4CommitParams {
             total_channels: total_channels as u32,
@@ -2112,13 +2264,24 @@ impl InklingModel {
                 batch.dispatch((N_HEAD_KV, 1, 1), (32, 1, 1));
             }
         }
-        let _ = batch.commit_and_wait();
+    }
 
+    /// Finalize host position, SWA rollback, and global page trimming after an encoded commit batch finishes.
+    pub fn finish_commit_verify_tree(&mut self, m: usize, n_keep: usize) {
+        let pos0 = self.pos;
         if n_keep < m && pos0 + m > SWA_WINDOW {
             self.restore_swa_ring_slots(pos0, m, n_keep);
         }
         self.pos = pos0 + n_keep;
         self.kv_pool.trim_to_pos(self.pos);
+    }
+
+    /// Commit an accepted tree path `path_rows` (`path_rows[0] == 0`, strictly increasing) after `forward_verify_tree`.
+    pub fn commit_verify_tree(&mut self, m: usize, path_rows: &[usize]) {
+        let batch = self.ctx.begin_batch().expect("commit_verify_tree batch");
+        self.encode_commit_verify_tree(&batch, m, path_rows);
+        let _ = batch.commit_and_wait();
+        self.finish_commit_verify_tree(m, path_rows.len());
     }
 
     fn backup_swa_ring_slots(&mut self, pos0: usize, m: usize) {
@@ -3096,8 +3259,13 @@ impl InklingModel {
             use_tree: u32::from(use_tree),
             global_idx: kv_slot.global_idx as u32,
         };
+        let use_tiled_attn = !use_tree && m >= 64;
         if kv_slot.is_turbo {
-            batch.set_pipeline(&self.pipes.attn_prefill_turbo);
+            batch.set_pipeline(if use_tiled_attn {
+                &self.pipes.attn_prefill_tiled_turbo
+            } else {
+                &self.pipes.attn_prefill_turbo
+            });
             batch.set_bytes(0, &attn_params);
             batch.set_buffer(1, &self.prefill.q, 0);
             batch.set_buffer(2, &self.kv_pool.k_buf, 0);
@@ -3110,7 +3278,11 @@ impl InklingModel {
             batch.set_buffer(9, &self.tree_rows, 0);
             batch.set_buffer(10, &self.kv_pool.page_table_buf, 0);
         } else {
-            batch.set_pipeline(&self.pipes.attn_prefill_f16);
+            batch.set_pipeline(if use_tiled_attn {
+                &self.pipes.attn_prefill_tiled_f16
+            } else {
+                &self.pipes.attn_prefill_f16
+            });
             batch.set_bytes(0, &attn_params);
             batch.set_buffer(1, &self.prefill.q, 0);
             if kv_slot.is_swa {
@@ -3127,7 +3299,7 @@ impl InklingModel {
             batch.set_buffer(8, &self.tree_rows, 0);
             batch.set_buffer(9, &self.kv_pool.page_table_buf, 0);
         }
-        batch.dispatch((N_HEAD, m, 1), (128, 1, 1));
+        batch.dispatch((N_HEAD, if use_tiled_attn { (m + 15) / 16 } else { m }, 1), (128, 1, 1));
 
         self.encode_gemm_q8(batch, layer.wo, &self.prefill.attn_out, 0, &self.prefill.wo_out, 0, m, N_EMBD, N_HEAD * HEAD_DIM);
         if record_conv_tape {
@@ -3244,7 +3416,7 @@ impl InklingModel {
         batch.set_buffer(1, &self.weights, layer.ffn_gate_inp);
         batch.set_buffer(2, &self.prefill.ffn_normed, 0);
         batch.set_buffer(3, &self.prefill.router_logits, 0);
-        batch.dispatch((N_EXPERT / 2, if m <= 16 { 1 } else { m }, 1), (64, 1, 1));
+        batch.dispatch((N_EXPERT / 2, (m + 15) / 16, 1), (64, 1, 1));
 
         let n_exp_u32 = N_EXPERT as u32;
         let w_scale = 8.0f32;
@@ -3269,13 +3441,18 @@ impl InklingModel {
         batch.dispatch((1, 1, 1), (128, 1, 1));
 
         let max_active = (m * 8).min(N_EXPERT);
+        let use_moe_mma = m >= 64;
         let gu_params = MoeBatchParams {
             k: N_EMBD as u32,
             n: N_FF_EXP as u32,
             expert_stride_bytes: layer.ffn_gate_up_stride as u32,
             m: m as u32,
         };
-        batch.set_pipeline(&self.pipes.moe_iq2_grouped);
+        batch.set_pipeline(if use_moe_mma {
+            &self.pipes.moe_iq2_prefill_mma
+        } else {
+            &self.pipes.moe_iq2_grouped
+        });
         batch.set_bytes(0, &gu_params);
         batch.set_buffer(1, &self.weights, layer.ffn_gate_up_exps);
         batch.set_buffer(2, &self.prefill.exp_counts, 0);
@@ -3293,21 +3470,39 @@ impl InklingModel {
             expert_stride_bytes: layer.ffn_down_stride as u32,
             m: m as u32,
         };
-        batch.set_pipeline(if layer.ffn_down_is_iq4 {
-            &self.pipes.moe_iq4_grouped
+        if use_moe_mma {
+            batch.set_pipeline(if layer.ffn_down_is_iq4 {
+                &self.pipes.moe_iq4_prefill_mma
+            } else {
+                &self.pipes.moe_q2_prefill_mma
+            });
+            batch.set_bytes(0, &dn_params);
+            batch.set_buffer(1, &self.weights, layer.ffn_down_exps);
+            batch.set_buffer(2, &self.prefill.exp_counts, 0);
+            batch.set_buffer(3, &self.prefill.exp_offsets, 0);
+            batch.set_buffer(4, &self.prefill.bucket_pairs, 0);
+            batch.set_buffer(5, &self.prefill.active_exps, 0);
+            batch.set_buffer(6, &self.prefill.active_count, 0);
+            batch.set_buffer(7, &self.prefill.moe_hidden, 0);
+            batch.set_buffer(8, &self.prefill.moe_partial, 0);
+            batch.dispatch((N_EMBD / 32, max_active, 1), (128, 1, 1));
         } else {
-            &self.pipes.moe_q2_grouped
-        });
-        batch.set_bytes(0, &dn_params);
-        batch.set_buffer(1, &self.weights, layer.ffn_down_exps);
-        batch.set_buffer(2, &self.prefill.exp_counts, 0);
-        batch.set_buffer(3, &self.prefill.exp_offsets, 0);
-        batch.set_buffer(4, &self.prefill.bucket_pairs, 0);
-        batch.set_buffer(5, &self.prefill.active_exps, 0);
-        batch.set_buffer(6, &self.prefill.active_count, 0);
-        batch.set_buffer(7, &self.prefill.moe_hidden, 0);
-        batch.set_buffer(8, &self.prefill.moe_partial, 0);
-        batch.dispatch((N_EMBD / 16, max_active, 1), (64, 1, 1));
+            batch.set_pipeline(if layer.ffn_down_is_iq4 {
+                &self.pipes.moe_iq4_grouped
+            } else {
+                &self.pipes.moe_q2_grouped
+            });
+            batch.set_bytes(0, &dn_params);
+            batch.set_buffer(1, &self.weights, layer.ffn_down_exps);
+            batch.set_buffer(2, &self.prefill.exp_counts, 0);
+            batch.set_buffer(3, &self.prefill.exp_offsets, 0);
+            batch.set_buffer(4, &self.prefill.bucket_pairs, 0);
+            batch.set_buffer(5, &self.prefill.active_exps, 0);
+            batch.set_buffer(6, &self.prefill.active_count, 0);
+            batch.set_buffer(7, &self.prefill.moe_hidden, 0);
+            batch.set_buffer(8, &self.prefill.moe_partial, 0);
+            batch.dispatch((N_EMBD / 16, max_active, 1), (64, 1, 1));
+        }
 
         if record_conv_tape {
             let red_p = MoeReduceConvVerifyParams {
@@ -4203,7 +4398,7 @@ impl InklingModel {
                 batch.set_buffer(1, &self.weights, l.ffn_gate_inp);
                 batch.set_buffer(2, &self.prefill.ffn_normed, 0);
                 batch.set_buffer(3, &self.prefill.router_logits, 0);
-                batch.dispatch((N_EXPERT / 2, if m <= 16 { 1 } else { m }, 1), (64, 1, 1));
+                batch.dispatch((N_EXPERT / 2, (m + 15) / 16, 1), (64, 1, 1));
                 batch.set_pipeline(&self.pipes.moe_topk8_batch);
                 batch.set_bytes(0, &ne);
                 batch.set_bytes(1, &ws);

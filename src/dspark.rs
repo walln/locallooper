@@ -1,11 +1,13 @@
 use std::path::Path;
 
 use crate::gguf::{GgmlType, GgufFile};
+use crate::grammar::ToolCallGrammar;
 use crate::metal::{CommandBatch, ComputePipeline, MetalBuffer};
 use crate::model::{
     HEAD_DIM, InklingModel, LOGIT_SOFTCAP, N_EMBD, N_HEAD, N_HEAD_KV, PREFILL_CHUNK, RMS_EPS,
     SWA_WINDOW, VOCAB_UNPADDED,
 };
+use crate::vocab::Vocab;
 
 const DSPARK_SHADER_SRC: &str = include_str!("../shaders/dspark.metal");
 
@@ -142,6 +144,69 @@ pub struct DsparkSnapshot {
     pub pos: usize,
     f_rnn: Vec<u8>,
     slots: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl DsparkSnapshot {
+    /// Return host RAM footprint of this DSpark snapshot in bytes.
+    pub fn host_bytes(&self) -> usize {
+        let sb: usize = self.slots.iter().map(|(k, v)| k.len() + v.len()).sum();
+        self.f_rnn.len() + sb
+    }
+
+    /// Serialize this DSpark snapshot into `out`.
+    pub fn encode_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.pos as u32).to_le_bytes());
+        out.extend_from_slice(&(self.f_rnn.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.f_rnn);
+        out.extend_from_slice(&(self.slots.len() as u32).to_le_bytes());
+        for (kb, vb) in &self.slots {
+            out.extend_from_slice(&(kb.len() as u32).to_le_bytes());
+            out.extend_from_slice(kb);
+            out.extend_from_slice(&(vb.len() as u32).to_le_bytes());
+            out.extend_from_slice(vb);
+        }
+    }
+
+    /// Deserialize a DSpark snapshot from `data`.
+    pub fn decode_bytes(data: &[u8]) -> Result<Self, String> {
+        let mut c = 0usize;
+        let read_u32 = |c: &mut usize| -> Result<usize, String> {
+            if *c + 4 > data.len() {
+                return Err("truncated DSpark snapshot".to_string());
+            }
+            let v = u32::from_le_bytes(data[*c..*c + 4].try_into().unwrap()) as usize;
+            *c += 4;
+            Ok(v)
+        };
+        let pos = read_u32(&mut c)?;
+        let fr_len = read_u32(&mut c)?;
+        if c + fr_len > data.len() {
+            return Err("truncated DSpark f_rnn".to_string());
+        }
+        let f_rnn = data[c..c + fr_len].to_vec();
+        c += fr_len;
+        let n_slots = read_u32(&mut c)?;
+        let mut slots = Vec::with_capacity(n_slots);
+        for _ in 0..n_slots {
+            let kl = read_u32(&mut c)?;
+            if c + kl > data.len() {
+                return Err("truncated DSpark slot K".to_string());
+            }
+            let kb = data[c..c + kl].to_vec();
+            c += kl;
+            let vl = read_u32(&mut c)?;
+            if c + vl > data.len() {
+                return Err("truncated DSpark slot V".to_string());
+            }
+            let vb = data[c..c + vl].to_vec();
+            c += vl;
+            slots.push((kb, vb));
+        }
+        if c != data.len() {
+            return Err("trailing bytes in DSpark snapshot".to_string());
+        }
+        Ok(Self { pos, f_rnn, slots })
+    }
 }
 
 /// Statistics collected across a speculative decoding run.
@@ -812,6 +877,27 @@ impl DsparkModel {
         n_gen: usize,
         k_max: usize,
         p_stop: f32,
+        on_token: F,
+    ) -> Result<SpecDecodeStats, String>
+    where
+        F: FnMut(u32) -> Result<bool, String>,
+    {
+        self.generate_greedy_stream_constrained(
+            target, first_tok, n_gen, k_max, p_stop, None, None, on_token,
+        )
+    }
+
+    /// Stream greedy tokens via adaptive DSpark with optional JSON-Schema tool-call grammar enforcement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_greedy_stream_constrained<F>(
+        &mut self,
+        target: &mut InklingModel,
+        first_tok: u32,
+        n_gen: usize,
+        k_max: usize,
+        p_stop: f32,
+        vocab: Option<&Vocab>,
+        mut grammar: Option<&mut ToolCallGrammar>,
         mut on_token: F,
     ) -> Result<SpecDecodeStats, String>
     where
@@ -820,6 +906,9 @@ impl DsparkModel {
         let mut stats = SpecDecodeStats::default();
         if n_gen == 0 {
             return Ok(stats);
+        }
+        if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+            g.observe_token(v, first_tok);
         }
         let mut produced = 1usize;
         if !on_token(first_tok)? {
@@ -839,7 +928,13 @@ impl DsparkModel {
                     skip_left -= 1;
                 }
                 let pos0 = target.pos();
-                let (next_tok, tgt_s) = target.forward_token_capture(cur_tok, true)?;
+                let (mut next_tok, tgt_s) = target.forward_token_capture(cur_tok, true)?;
+                if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+                    if g.is_active() && !g.accepts_token(v, next_tok) {
+                        next_tok = g.select_valid_greedy(v, target.logits());
+                    }
+                    g.observe_token(v, next_tok);
+                }
                 stats.target_gpu_s += tgt_s;
                 stats.single_calls += 1;
                 stats.inject_gpu_s += self.inject_context(target, pos0, 1, 1)?;
@@ -859,7 +954,13 @@ impl DsparkModel {
             if k_keep == 0 {
                 miss_streak = (miss_streak + 1).min(4);
                 skip_left = (1usize << (miss_streak - 1)).min(4);
-                let (next_tok, tgt_s) = target.forward_token_capture(cur_tok, true)?;
+                let (mut next_tok, tgt_s) = target.forward_token_capture(cur_tok, true)?;
+                if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+                    if g.is_active() && !g.accepts_token(v, next_tok) {
+                        next_tok = g.select_valid_greedy(v, target.logits());
+                    }
+                    g.observe_token(v, next_tok);
+                }
                 stats.target_gpu_s += tgt_s;
                 stats.single_calls += 1;
                 stats.inject_gpu_s += self.inject_context(target, pos0, 1, 1)?;
@@ -881,10 +982,23 @@ impl DsparkModel {
             stats.verify_calls += 1;
             stats.total_drafted += k_keep;
 
+            let v_logits = target.verify_logits();
             let mut n_accepted = 0usize;
-            while n_accepted < k_keep && preds[n_accepted] == cand_toks[n_accepted] {
-                n_accepted += 1;
-            }
+            let bonus_tok = loop {
+                let mut pred = preds[n_accepted];
+                if let (Some(v), Some(g)) = (vocab, grammar.as_deref_mut()) {
+                    if g.is_active() && !g.accepts_token(v, pred) {
+                        let row = &v_logits[n_accepted * VOCAB_UNPADDED..(n_accepted + 1) * VOCAB_UNPADDED];
+                        pred = g.select_valid_greedy(v, row);
+                    }
+                    g.observe_token(v, pred);
+                }
+                if n_accepted < k_keep && pred == cand_toks[n_accepted] {
+                    n_accepted += 1;
+                } else {
+                    break pred;
+                }
+            };
             stats.total_accepted += n_accepted;
             if n_accepted >= 2 {
                 miss_streak = 0;
@@ -906,7 +1020,6 @@ impl DsparkModel {
                     }
                 }
             }
-            let bonus_tok = preds[n_accepted];
             if !stopped {
                 actual_keep = n_keep;
                 if produced < n_gen {

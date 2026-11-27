@@ -175,6 +175,7 @@ pub fn render_chat_segments(
                     .unwrap_or("");
                 let parameters = fn_obj
                     .get("parameters")
+                    .or_else(|| fn_obj.get("input_schema"))
                     .cloned()
                     .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
                 let tool_type = tool
@@ -357,6 +358,280 @@ pub fn render_chat_segments(
     }
     push_text_segment(&mut segments, &out);
     Ok(segments)
+}
+
+fn anthropic_image_part_to_openai(part: &JsonValue) -> Result<JsonValue, String> {
+    let source = part
+        .get("source")
+        .ok_or_else(|| "Anthropic image block missing source".to_string())?;
+    let stype = source
+        .get("type")
+        .and_then(|v| v.as_str().ok())
+        .unwrap_or("");
+    let url = match stype {
+        "base64" => {
+            let media = source
+                .get("media_type")
+                .and_then(|v| v.as_str().ok())
+                .unwrap_or("image/png");
+            let data = source
+                .get("data")
+                .and_then(|v| v.as_str().ok())
+                .ok_or_else(|| "Anthropic base64 image source missing data".to_string())?;
+            format!("data:{media};base64,{data}")
+        }
+        "url" => source
+            .get("url")
+            .and_then(|v| v.as_str().ok())
+            .ok_or_else(|| "Anthropic url image source missing url".to_string())?
+            .to_string(),
+        other => return Err(format!("unsupported Anthropic image source type: {other}")),
+    };
+    let mut iu = BTreeMap::new();
+    iu.insert("url".to_string(), JsonValue::String(url));
+    let mut obj = BTreeMap::new();
+    obj.insert("type".to_string(), JsonValue::String("image_url".to_string()));
+    obj.insert("image_url".to_string(), JsonValue::Object(iu));
+    Ok(JsonValue::Object(obj))
+}
+
+fn anthropic_thinking_to_effort(thinking: Option<&JsonValue>) -> Result<JsonValue, String> {
+    let Some(val) = thinking else {
+        return Ok(JsonValue::String("none".to_string()));
+    };
+    if matches!(val, JsonValue::Null) {
+        return Ok(JsonValue::String("none".to_string()));
+    }
+    let ttype = val
+        .get("type")
+        .and_then(|v| v.as_str().ok())
+        .unwrap_or("disabled");
+    match ttype {
+        "disabled" => Ok(JsonValue::String("none".to_string())),
+        "enabled" | "adaptive" => {
+            let budget = val
+                .get("budget_tokens")
+                .and_then(|v| v.as_f64().ok())
+                .unwrap_or(4096.0);
+            let effort = if budget <= 1024.0 {
+                0.2
+            } else if budget <= 4096.0 {
+                0.7
+            } else {
+                0.9
+            };
+            Ok(JsonValue::Number(effort))
+        }
+        other => Err(format!("unsupported Anthropic thinking.type: {other}")),
+    }
+}
+
+/// Render an Anthropic `/v1/messages` request into Inkling-2 prompt segments via the shared chat template.
+pub fn render_anthropic_segments(
+    system: Option<&JsonValue>,
+    messages: &[JsonValue],
+    tools: Option<&[JsonValue]>,
+    thinking: Option<&JsonValue>,
+) -> Result<Vec<ChatSegment>, String> {
+    let mut oai_messages: Vec<JsonValue> = Vec::with_capacity(messages.len() + 2);
+
+    match system {
+        Some(JsonValue::String(s)) if !s.is_empty() => {
+            let mut sys_msg = BTreeMap::new();
+            sys_msg.insert("role".to_string(), JsonValue::String("system".to_string()));
+            sys_msg.insert("content".to_string(), JsonValue::String(s.clone()));
+            oai_messages.push(JsonValue::Object(sys_msg));
+        }
+        Some(JsonValue::Array(blocks)) => {
+            let mut sys_text = String::new();
+            for blk in blocks {
+                if let Some(t) = blk.get("text").and_then(|v| v.as_str().ok()) {
+                    if !sys_text.is_empty() {
+                        sys_text.push('\n');
+                    }
+                    sys_text.push_str(t);
+                }
+            }
+            if !sys_text.is_empty() {
+                let mut sys_msg = BTreeMap::new();
+                sys_msg.insert("role".to_string(), JsonValue::String("system".to_string()));
+                sys_msg.insert("content".to_string(), JsonValue::String(sys_text));
+                oai_messages.push(JsonValue::Object(sys_msg));
+            }
+        }
+        _ => {}
+    }
+
+    for msg in messages {
+        let role = msg
+            .get("role")
+            .and_then(|v| v.as_str().ok())
+            .ok_or_else(|| "Anthropic message missing role".to_string())?;
+        if role != "user" && role != "assistant" {
+            return Err(format!("invalid Anthropic message role: {role}"));
+        }
+        match msg.get("content") {
+            Some(JsonValue::String(text)) => {
+                let mut m = BTreeMap::new();
+                m.insert("role".to_string(), JsonValue::String(role.to_string()));
+                m.insert("content".to_string(), JsonValue::String(text.clone()));
+                oai_messages.push(JsonValue::Object(m));
+            }
+            Some(JsonValue::Array(blocks)) => {
+                if role == "user" {
+                    let mut tool_msgs: Vec<JsonValue> = Vec::new();
+                    let mut user_parts: Vec<JsonValue> = Vec::new();
+                    for blk in blocks {
+                        let btype = blk
+                            .get("type")
+                            .and_then(|v| v.as_str().ok())
+                            .unwrap_or("text");
+                        match btype {
+                            "text" => {
+                                let t = blk
+                                    .get("text")
+                                    .and_then(|v| v.as_str().ok())
+                                    .unwrap_or("");
+                                let mut p = BTreeMap::new();
+                                p.insert("type".to_string(), JsonValue::String("text".to_string()));
+                                p.insert("text".to_string(), JsonValue::String(t.to_string()));
+                                user_parts.push(JsonValue::Object(p));
+                            }
+                            "image" => {
+                                user_parts.push(anthropic_image_part_to_openai(blk)?);
+                            }
+                            "tool_result" => {
+                                let cid = blk
+                                    .get("tool_use_id")
+                                    .and_then(|v| v.as_str().ok())
+                                    .unwrap_or("");
+                                let mut tm = BTreeMap::new();
+                                tm.insert("role".to_string(), JsonValue::String("tool".to_string()));
+                                tm.insert(
+                                    "tool_call_id".to_string(),
+                                    JsonValue::String(cid.to_string()),
+                                );
+                                match blk.get("content") {
+                                    Some(JsonValue::String(s)) => {
+                                        tm.insert("content".to_string(), JsonValue::String(s.clone()));
+                                    }
+                                    Some(JsonValue::Array(parts)) => {
+                                        let mut tparts = Vec::new();
+                                        for tp in parts {
+                                            let tt = tp
+                                                .get("type")
+                                                .and_then(|v| v.as_str().ok())
+                                                .unwrap_or("text");
+                                            if tt == "image" {
+                                                tparts.push(anthropic_image_part_to_openai(tp)?);
+                                            } else {
+                                                let txt = tp
+                                                    .get("text")
+                                                    .and_then(|v| v.as_str().ok())
+                                                    .unwrap_or("");
+                                                let mut p = BTreeMap::new();
+                                                p.insert(
+                                                    "type".to_string(),
+                                                    JsonValue::String("text".to_string()),
+                                                );
+                                                p.insert(
+                                                    "text".to_string(),
+                                                    JsonValue::String(txt.to_string()),
+                                                );
+                                                tparts.push(JsonValue::Object(p));
+                                            }
+                                        }
+                                        tm.insert("content".to_string(), JsonValue::Array(tparts));
+                                    }
+                                    _ => {
+                                        tm.insert(
+                                            "content".to_string(),
+                                            JsonValue::String(String::new()),
+                                        );
+                                    }
+                                }
+                                tool_msgs.push(JsonValue::Object(tm));
+                            }
+                            other => {
+                                return Err(format!("unsupported Anthropic user block type: {other}"));
+                            }
+                        }
+                    }
+                    oai_messages.extend(tool_msgs);
+                    if !user_parts.is_empty() {
+                        let mut um = BTreeMap::new();
+                        um.insert("role".to_string(), JsonValue::String("user".to_string()));
+                        um.insert("content".to_string(), JsonValue::Array(user_parts));
+                        oai_messages.push(JsonValue::Object(um));
+                    }
+                } else {
+                    let mut reasoning = String::new();
+                    let mut text = String::new();
+                    let mut tool_calls: Vec<JsonValue> = Vec::new();
+                    for blk in blocks {
+                        let btype = blk
+                            .get("type")
+                            .and_then(|v| v.as_str().ok())
+                            .unwrap_or("text");
+                        match btype {
+                            "thinking" => {
+                                if let Some(t) = blk.get("thinking").and_then(|v| v.as_str().ok()) {
+                                    reasoning.push_str(t);
+                                }
+                            }
+                            "text" => {
+                                if let Some(t) = blk.get("text").and_then(|v| v.as_str().ok()) {
+                                    text.push_str(t);
+                                }
+                            }
+                            "tool_use" => {
+                                let id = blk
+                                    .get("id")
+                                    .and_then(|v| v.as_str().ok())
+                                    .unwrap_or("");
+                                let name = blk
+                                    .get("name")
+                                    .and_then(|v| v.as_str().ok())
+                                    .ok_or_else(|| "Anthropic tool_use missing name".to_string())?;
+                                let input = blk
+                                    .get("input")
+                                    .cloned()
+                                    .unwrap_or_else(|| JsonValue::Object(BTreeMap::new()));
+                                let mut fn_obj = BTreeMap::new();
+                                fn_obj.insert("name".to_string(), JsonValue::String(name.to_string()));
+                                fn_obj.insert("arguments".to_string(), input);
+                                let mut tc = BTreeMap::new();
+                                tc.insert("id".to_string(), JsonValue::String(id.to_string()));
+                                tc.insert("type".to_string(), JsonValue::String("function".to_string()));
+                                tc.insert("function".to_string(), JsonValue::Object(fn_obj));
+                                tool_calls.push(JsonValue::Object(tc));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut am = BTreeMap::new();
+                    am.insert("role".to_string(), JsonValue::String("assistant".to_string()));
+                    am.insert("content".to_string(), JsonValue::String(text));
+                    if !reasoning.is_empty() {
+                        am.insert("reasoning_content".to_string(), JsonValue::String(reasoning));
+                    }
+                    if !tool_calls.is_empty() {
+                        am.insert("tool_calls".to_string(), JsonValue::Array(tool_calls));
+                    }
+                    oai_messages.push(JsonValue::Object(am));
+                }
+            }
+            _ => {
+                let mut m = BTreeMap::new();
+                m.insert("role".to_string(), JsonValue::String(role.to_string()));
+                m.insert("content".to_string(), JsonValue::String(String::new()));
+                oai_messages.push(JsonValue::Object(m));
+            }
+        }
+    }
+
+    let effort_val = anthropic_thinking_to_effort(thinking)?;
+    render_chat_segments(&oai_messages, tools, Some(&effort_val), true)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

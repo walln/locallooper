@@ -3,6 +3,7 @@ mod dflash2;
 mod dspark;
 mod expert_store;
 mod gguf;
+mod grammar;
 mod image;
 mod json;
 mod metal;
@@ -841,6 +842,8 @@ fn run_verify_tokenizer(model_path: &PathBuf, oracle_path: &PathBuf) -> Result<(
         return Err(format!("stream parser mismatch: reason={got_reason:?} tc={tc:?} stop={got_stop}"));
     }
     println!("  [OK] stream parser thinking + tool_call + stop passed");
+    crate::grammar::ToolCallGrammar::verify_self_test(&vocab)?;
+    println!("  [OK] JSON-Schema tool-call grammar self-test passed");
     Ok(())
 }
 
@@ -1373,7 +1376,9 @@ fn run_verify_vision(
 }
 
 fn run_verify_paged(model_path: &PathBuf, dflash2_path: &PathBuf) -> Result<(), String> {
-    use crate::prefix_cache::{text_cache_key, Drafter, PrefixCache};
+    use crate::prefix_cache::{
+        compute_cache_fingerprint, text_cache_key, DiskCacheConfig, Drafter, PrefixCache,
+    };
 
     let t_load = Instant::now();
     let mut target = InklingModel::load(model_path, 65536, KvMode::TurboQuant)?;
@@ -1391,6 +1396,7 @@ fn run_verify_paged(model_path: &PathBuf, dflash2_path: &PathBuf) -> Result<(), 
         "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>",
         "<|message_user|><|content_text|>Remember the following project specification carefully:\n",
         "Project codename: Aurora-7. Primary port: 9443. Storage page size: 32 tokens.\n",
+        "Cache retention window: 60 minutes. Maximum disk footprint: 2048 MiB. Protocol: HTTP/1.1.\n",
         "Answer in one concise sentence without extra commentary.<|end_message|>",
     );
     let q_a = "<|message_user|><|content_text|>What is the project codename and primary port?<|end_message|><|message_model|>";
@@ -1502,11 +1508,107 @@ fn run_verify_paged(model_path: &PathBuf, dflash2_path: &PathBuf) -> Result<(), 
     if live_end != 0 {
         return Err(format!("KV page leak after long run: {live_end} pages still live"));
     }
-    println!("  [OK] Paged TurboQuant KV + block prefix cache + compact DFlash2 snapshot verification passed!");
+
+    let tmp_dir = std::env::temp_dir().join(format!("locallooper_disk_cache_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let fp = compute_cache_fingerprint(model_path, target.kv_mode(), drafter.name(), Some(dflash2_path));
+    let dcfg = DiskCacheConfig {
+        dir: tmp_dir.clone(),
+        ttl_secs: 3600,
+        max_bytes: 512 * 1024 * 1024,
+        fingerprint: fp,
+        kv_mode: target.kv_mode(),
+        drafter_kind: drafter.kind_id(),
+    };
+    {
+        let mut disk_cache = PrefixCache::with_disk(4, dcfg.clone())?;
+        target.reset();
+        let _ = drafter.prefill_pair_segments(&mut target, &[PromptSegment::Tokens(&base_toks)])?;
+        disk_cache.save_checkpoint(&keys_base, &mut target, Some(&drafter));
+        let st = disk_cache.disk_stats();
+        if st.entries != 1 || st.bytes == 0 {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!("expected 1 persisted disk entry, got {st:?}"));
+        }
+        disk_cache.clear(&mut target);
+        target.reset();
+    }
+
+    {
+        let mut reloaded = PrefixCache::with_disk(4, dcfg.clone())?;
+        let st = reloaded.disk_stats();
+        if st.entries != 1 {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!("reloaded disk cache expected 1 entry, got {}", st.entries));
+        }
+        let t_disk = Instant::now();
+        let disk_reused = reloaded.restore_longest_prefix(&mut target, Some(&mut drafter), &keys_b);
+        let disk_ms = t_disk.elapsed().as_secs_f64() * 1e3;
+        if disk_reused != base_toks.len() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!("disk reload reused {disk_reused} != {}", base_toks.len()));
+        }
+        let (fb2, _, _) = drafter.prefill_pair_segments(&mut target, &[PromptSegment::Tokens(&qb_toks)])?;
+        let (gen_disk, _) = match &mut drafter {
+            Drafter::Dflash2(df) => df.generate_greedy(&mut target, &prompt_b, fb2, 48, 7, 0.40, true)?,
+            _ => unreachable!(),
+        };
+        let match_disk = fresh_b.iter().zip(gen_disk.iter()).take_while(|(x, y)| x == y).count();
+        println!(
+            "  [6] Disk prefix cache cold-restart reload: reused {disk_reused} tok ({:.2} MiB on disk) in {:.1}ms, match={match_disk}/48",
+            (st.bytes as f64) / (1024.0 * 1024.0),
+            disk_ms,
+        );
+        if match_disk < 24 {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!("disk reload output diverged: {match_disk}/48"));
+        }
+        reloaded.clear(&mut target);
+        target.reset();
+    }
+
+    {
+        let mut wrong_fp_cfg = dcfg.clone();
+        wrong_fp_cfg.fingerprint ^= 0x1234_5678_9abc_def0;
+        let wrong_cache = PrefixCache::with_disk(4, wrong_fp_cfg)?;
+        if wrong_cache.disk_stats().entries != 0 {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err("mismatched model fingerprint should not index incompatible disk entry".to_string());
+        }
+    }
+
+    {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let mut short_ttl_cfg = dcfg.clone();
+        short_ttl_cfg.ttl_secs = 1;
+        let ttl_cache = PrefixCache::with_disk(4, short_ttl_cfg)?;
+        let remaining_files = fs::read_dir(&tmp_dir)
+            .map(|rd| rd.flatten().count())
+            .unwrap_or(0);
+        if ttl_cache.disk_stats().entries != 0 || remaining_files != 0 {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!(
+                "TTL expiry failed: entries={}, remaining_files={remaining_files}",
+                ttl_cache.disk_stats().entries
+            ));
+        }
+        println!("  [7] Disk prefix cache fingerprint isolation + TTL expiry deletion passed (0 stale files remaining)");
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let (live_final, _) = target.kv_pool_stats();
+    if live_final != 0 {
+        return Err(format!("KV page leak after disk cache verification: {live_final} pages still live"));
+    }
+    println!("  [OK] Paged TurboQuant KV + block prefix cache + TTL-bounded disk persistence verified!");
     Ok(())
 }
 
 fn parse_serve_args(args: &[String]) -> Result<ServerConfig, String> {
+    use crate::prefix_cache::{
+        default_disk_cache_dir, DEFAULT_PREFIX_CACHE_MAX_MIB, DEFAULT_PREFIX_CACHE_TTL_SECS,
+    };
+
     let default_mmproj = PathBuf::from("models/mmproj-Inkling-2-Mini-Q8_0.gguf");
     let default_dflash2 = PathBuf::from("models/Inkling-2-Mini-DFlash2/model.safetensors");
     let default_dspark = PathBuf::from("models/dspark-Inkling-2-Mini-Q8_0.gguf");
@@ -1524,6 +1626,9 @@ fn parse_serve_args(args: &[String]) -> Result<ServerConfig, String> {
         draft_k_max: 7,
         draft_p_stop: 0.40,
         use_pld: true,
+        prefix_cache_dir: Some(default_disk_cache_dir()),
+        prefix_cache_ttl_secs: DEFAULT_PREFIX_CACHE_TTL_SECS,
+        prefix_cache_max_mib: DEFAULT_PREFIX_CACHE_MAX_MIB,
     };
     let mut no_mmproj = false;
     let mut explicit_mmproj = false;
@@ -1619,6 +1724,30 @@ fn parse_serve_args(args: &[String]) -> Result<ServerConfig, String> {
                     .parse()
                     .map_err(|e| format!("invalid --p-stop: {e}"))?;
                 explicit_p_stop = true;
+            }
+            "--prefix-cache-dir" => {
+                i += 1;
+                cfg.prefix_cache_dir =
+                    Some(PathBuf::from(args.get(i).ok_or("--prefix-cache-dir requires value")?));
+            }
+            "--no-prefix-cache-disk" => {
+                cfg.prefix_cache_dir = None;
+            }
+            "--prefix-cache-ttl-secs" => {
+                i += 1;
+                cfg.prefix_cache_ttl_secs = args
+                    .get(i)
+                    .ok_or("--prefix-cache-ttl-secs requires value")?
+                    .parse()
+                    .map_err(|e| format!("invalid --prefix-cache-ttl-secs: {e}"))?;
+            }
+            "--prefix-cache-max-mib" => {
+                i += 1;
+                cfg.prefix_cache_max_mib = args
+                    .get(i)
+                    .ok_or("--prefix-cache-max-mib requires value")?
+                    .parse()
+                    .map_err(|e| format!("invalid --prefix-cache-max-mib: {e}"))?;
             }
             other => return Err(format!("unknown serve flag '{other}'")),
         }
