@@ -1031,14 +1031,15 @@ fn run_verify_dflash2(
 
     let configs: &[(usize, f32, bool)] = &[
         (7, 0.0, false),
-        (7, 0.25, false),
+        (7, 0.0, true),
         (7, 0.40, false),
-        (7, 0.55, false),
         (7, 0.40, true),
     ];
     for &(k_max, p_stop, use_pld) in configs {
+        dflash2.reset_adaptive_state();
         println!(
-            "\n================ DFlash2 Config: k_max={k_max}, p_stop={p_stop:.2}, pld={use_pld} ================"
+            "\n================ DFlash2 Tree Config: k_max={k_max}, dynamic={}, pld={use_pld} ================",
+            p_stop > 0.0,
         );
         let mut total_toks = 0usize;
         let mut total_wall_s = 0.0;
@@ -1294,7 +1295,7 @@ fn run_verify_vision(
 
         target.reset();
         let t_pf = Instant::now();
-        let first_tok = if let Some(ref df) = dflash2 {
+        let first_tok = if let Some(ref mut df) = dflash2 {
             let (ft, _, _) = df.prefill_pair_segments(&mut target, &segs)?;
             ft
         } else {
@@ -1371,6 +1372,140 @@ fn run_verify_vision(
     Ok(())
 }
 
+fn run_verify_paged(model_path: &PathBuf, dflash2_path: &PathBuf) -> Result<(), String> {
+    use crate::prefix_cache::{text_cache_key, Drafter, PrefixCache};
+
+    let t_load = Instant::now();
+    let mut target = InklingModel::load(model_path, 65536, KvMode::TurboQuant)?;
+    let mut drafter = Drafter::Dflash2(Dflash2Model::load(dflash2_path, &target)?);
+    let vocab = Vocab::from_gguf_path(model_path)?;
+    let (live0, cap0) = target.kv_pool_stats();
+    println!(
+        "Loaded 64K paged TurboQuant + DFlash2 on {} in {:.2}s (startup KV={:.1} MiB, pool={live0}/{cap0} pages)",
+        target.device_name(),
+        t_load.elapsed().as_secs_f64(),
+        (target.kv_cache_bytes() as f64) / (1024.0 * 1024.0),
+    );
+
+    let base_prompt = concat!(
+        "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>",
+        "<|message_user|><|content_text|>Remember the following project specification carefully:\n",
+        "Project codename: Aurora-7. Primary port: 9443. Storage page size: 32 tokens.\n",
+        "Answer in one concise sentence without extra commentary.<|end_message|>",
+    );
+    let q_a = "<|message_user|><|content_text|>What is the project codename and primary port?<|end_message|><|message_model|>";
+    let q_b = "<|message_user|><|content_text|>What is the storage page size in tokens?<|end_message|><|message_model|>";
+
+    let base_toks = vocab.encode(base_prompt, true);
+    let qa_toks = vocab.encode(q_a, true);
+    let qb_toks = vocab.encode(q_b, true);
+    let mut prompt_a = base_toks.clone();
+    prompt_a.extend_from_slice(&qa_toks);
+    let mut prompt_b = base_toks.clone();
+    prompt_b.extend_from_slice(&qb_toks);
+
+    let keys_base: Vec<u64> = base_toks.iter().map(|&t| text_cache_key(t)).collect();
+    let keys_a: Vec<u64> = prompt_a.iter().map(|&t| text_cache_key(t)).collect();
+    let keys_b: Vec<u64> = prompt_b.iter().map(|&t| text_cache_key(t)).collect();
+
+    target.reset();
+    let (fresh_b_first, _) = target.prefill_tokens(&prompt_b)?;
+    let mut fresh_b = vec![fresh_b_first];
+    let mut cur = fresh_b_first;
+    for _ in 1..48 {
+        let (nt, _) = target.forward_token(cur, true)?;
+        fresh_b.push(nt);
+        cur = nt;
+    }
+
+    let mut cache = PrefixCache::new(2);
+    target.reset();
+    let _ = drafter.prefill_pair_segments(&mut target, &[PromptSegment::Tokens(&base_toks)])?;
+    cache.save_checkpoint(&keys_base, &mut target, Some(&drafter));
+    let (live_after_base, _) = target.kv_pool_stats();
+    let (pc_n, pc_bytes) = cache.stats();
+    println!(
+        "  [1] Saved mid-page checkpoint at pos={} (pos%32={}): entries={pc_n}, host={:.2} MiB, pool_live={live_after_base}",
+        base_toks.len(),
+        base_toks.len() % 32,
+        (pc_bytes as f64) / (1024.0 * 1024.0),
+    );
+
+    let (fa, _, _) = drafter.prefill_pair_segments(&mut target, &[PromptSegment::Tokens(&qa_toks)])?;
+    cache.save_checkpoint(&keys_a, &mut target, Some(&drafter));
+    let gen_a = match &mut drafter {
+        Drafter::Dflash2(df) => df.generate_greedy(&mut target, &prompt_a, fa, 48, 7, 0.40, true)?.0,
+        _ => unreachable!(),
+    };
+    let (live_after_a, _) = target.kv_pool_stats();
+    println!(
+        "  [2] Branch A (CoW tail + DFlash2 tree): pool_live={live_after_a}, text={:?}",
+        vocab.decode(&gen_a, true),
+    );
+
+    let t_restore = Instant::now();
+    let reused = cache.restore_longest_prefix(&mut target, Some(&mut drafter), &keys_b);
+    let restore_ms = t_restore.elapsed().as_secs_f64() * 1e3;
+    if reused != base_toks.len() {
+        return Err(format!("expected prefix reuse {}, got {reused}", base_toks.len()));
+    }
+    let t_rb = Instant::now();
+    let (fb, _, _) = drafter.prefill_pair_segments(&mut target, &[PromptSegment::Tokens(&qb_toks)])?;
+    let (gen_b, st_b) = match &mut drafter {
+        Drafter::Dflash2(df) => df.generate_greedy(&mut target, &prompt_b, fb, 48, 7, 0.40, true)?,
+        _ => unreachable!(),
+    };
+    let match_b = fresh_b.iter().zip(gen_b.iter()).take_while(|(x, y)| x == y).count();
+    println!(
+        "  [3] Branch B (reused {reused} tok, INT8 conv + <=9MiB DFlash2 rebuild in {:.2}ms, suffix+48tok in {:.1}ms): match={match_b}/48 ({:.2} tok/step), text={:?}",
+        restore_ms,
+        t_rb.elapsed().as_secs_f64() * 1e3,
+        47.0 / ((st_b.verify_calls + st_b.single_calls).max(1) as f64),
+        vocab.decode(&gen_b, true),
+    );
+    if match_b < 24 {
+        return Err(format!("Branch B diverged early after paged prefix restore: {match_b}/48"));
+    }
+
+    cache.clear(&mut target);
+    target.reset();
+    let (live_after_clear, _) = target.kv_pool_stats();
+    if live_after_clear != 0 {
+        return Err(format!("KV page leak after cache clear + reset: {live_after_clear} pages still live"));
+    }
+    println!("  [4] Page refcount leak check passed: live_pages=0 after cache.clear() + target.reset()");
+
+    let mut long_prompt = Vec::with_capacity(2400);
+    while long_prompt.len() < 2360 {
+        long_prompt.extend_from_slice(&base_toks);
+    }
+    long_prompt.truncate(2360);
+    long_prompt.extend_from_slice(&qa_toks);
+    let t_long = Instant::now();
+    let (fl, _, _) = drafter.prefill_pair_segments(&mut target, &[PromptSegment::Tokens(&long_prompt)])?;
+    let (gen_long, st_long) = match &mut drafter {
+        Drafter::Dflash2(df) => df.generate_greedy(&mut target, &long_prompt, fl, 48, 7, 0.40, true)?,
+        _ => unreachable!(),
+    };
+    let (live_long, cap_long) = target.kv_pool_stats();
+    println!(
+        "  [5] Elastic pool growth ({} tok > 2048 initial): pool={live_long}/{cap_long} pages, KV={:.1} MiB, {:.2}s, acc={:.1}% ({:.2} tok/step), text={:?}",
+        long_prompt.len(),
+        (target.kv_cache_bytes() as f64) / (1024.0 * 1024.0),
+        t_long.elapsed().as_secs_f64(),
+        100.0 * (st_long.total_accepted as f64) / (st_long.total_drafted.max(1) as f64),
+        47.0 / ((st_long.verify_calls + st_long.single_calls).max(1) as f64),
+        vocab.decode(&gen_long, true),
+    );
+    target.reset();
+    let (live_end, _) = target.kv_pool_stats();
+    if live_end != 0 {
+        return Err(format!("KV page leak after long run: {live_end} pages still live"));
+    }
+    println!("  [OK] Paged TurboQuant KV + block prefix cache + compact DFlash2 snapshot verification passed!");
+    Ok(())
+}
+
 fn parse_serve_args(args: &[String]) -> Result<ServerConfig, String> {
     let default_mmproj = PathBuf::from("models/mmproj-Inkling-2-Mini-Q8_0.gguf");
     let default_dflash2 = PathBuf::from("models/Inkling-2-Mini-DFlash2/model.safetensors");
@@ -1383,7 +1518,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServerConfig, String> {
         dflash2_path: None,
         dspark_path: None,
         kv_mode: KvMode::TurboQuant,
-        max_ctx: 16384,
+        max_ctx: 65536,
         budget_mib: None,
         pack_path: None,
         draft_k_max: 7,
@@ -1576,6 +1711,8 @@ fn main() {
             m.profile_verify(4)?;
             m.profile_verify(6)?;
             m.profile_verify(8)?;
+            m.profile_verify(12)?;
+            m.profile_verify(16)?;
             d.profile_draft(&m, 5)?;
             d.profile_draft(&m, 7)?;
             let dflash2_path = PathBuf::from("models/Inkling-2-Mini-DFlash2/model.safetensors");
@@ -1621,6 +1758,13 @@ fn main() {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("tests/golden/m1max_oracle.json"));
             run_verify_dflash2(&model_path, &dflash2_path, &oracle_path)
+        }
+        "verify-paged" => {
+            let dflash2_path = args
+                .get(3)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("models/Inkling-2-Mini-DFlash2/model.safetensors"));
+            run_verify_paged(&model_path, &dflash2_path)
         }
         "verify-vision" => {
             let mmproj_path = args

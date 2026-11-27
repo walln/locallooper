@@ -1099,10 +1099,10 @@ kernel void gemm_q6_k_multi(
                     const half4 acc1 = fma(w0, s_x[1][sx], fma(w1, s_x[1][sx + 8u], fma(w2, s_x[1][sx + 16u], w3 * s_x[1][sx + 24u])));
                     const half4 acc2 = fma(w0, s_x[2][sx], fma(w1, s_x[2][sx + 8u], fma(w2, s_x[2][sx + 16u], w3 * s_x[2][sx + 24u])));
                     const half4 acc3 = fma(w0, s_x[3][sx], fma(w1, s_x[3][sx + 8u], fma(w2, s_x[3][sx + 16u], w3 * s_x[3][sx + 24u])));
-                    s0 = fma(d256, float(acc0.x + acc0.y) + float(acc0.z + acc0.w), s0);
-                    s1 = fma(d256, float(acc1.x + acc1.y) + float(acc1.z + acc1.w), s1);
-                    s2 = fma(d256, float(acc2.x + acc2.y) + float(acc2.z + acc2.w), s2);
-                    s3 = fma(d256, float(acc3.x + acc3.y) + float(acc3.z + acc3.w), s3);
+                    s0 = fma(d256, float(acc0.x) + float(acc0.y) + float(acc0.z) + float(acc0.w), s0);
+                    s1 = fma(d256, float(acc1.x) + float(acc1.y) + float(acc1.z) + float(acc1.w), s1);
+                    s2 = fma(d256, float(acc2.x) + float(acc2.y) + float(acc2.z) + float(acc2.w), s2);
+                    s3 = fma(d256, float(acc3.x) + float(acc3.y) + float(acc3.z) + float(acc3.w), s3);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1116,6 +1116,279 @@ kernel void gemm_q6_k_multi(
             if (1u < p.m) { out[p.n + row] = s1; }
             if (2u < p.m) { out[2u * p.n + row] = s2; }
             if (3u < p.m) { out[3u * p.n + row] = s3; }
+        }
+    } else if (p.m <= 6u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+        for (uint ibl = 0; ibl < nb; ++ibl) {
+            const uint base4 = ibl << 6;
+            s_x[r_tid][c_tid] = half4(x4[r_tid * k4 + base4 + c_tid]) * 0.0625h;
+            s_x[r_tid + 2u][c_tid] = half4(x4[(r_tid + 2u) * k4 + base4 + c_tid]) * 0.0625h;
+            if (r_tid + 4u < p.m) {
+                s_x[r_tid + 4u][c_tid] = half4(x4[(r_tid + 4u) * k4 + base4 + c_tid]) * 0.0625h;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (valid) {
+                device const block_q6_K * blk = w_row + ibl;
+                const float d256 = float(blk->d) * 256.0f;
+                #pragma clang loop unroll(full)
+                for (uint half_idx = 0; half_idx < 2; ++half_idx) {
+                    const uint sx = (half_idx << 5) + sub;
+                    device const uchar * ql = blk->ql + (half_idx << 6) + l;
+                    device const uchar * qh = blk->qh + (half_idx << 5) + l;
+                    device const int8_t * sc = blk->scales + (half_idx << 3) + is;
+                    const uchar a0 = ql[0], a1 = ql[1], a2 = ql[2], a3 = ql[3];
+                    const uchar b0 = ql[32], b1 = ql[33], b2 = ql[34], b3 = ql[35];
+                    const uchar h0 = qh[0], h1 = qh[1], h2 = qh[2], h3 = qh[3];
+
+                    const half4 w0 = (half(sc[0]) * 0.0625h) * half4(
+                        half(int((a0 & 0xFu) | ((h0 & 3u) << 4)) - 32),
+                        half(int((a1 & 0xFu) | ((h1 & 3u) << 4)) - 32),
+                        half(int((a2 & 0xFu) | ((h2 & 3u) << 4)) - 32),
+                        half(int((a3 & 0xFu) | ((h3 & 3u) << 4)) - 32)
+                    );
+                    const half4 w1 = (half(sc[2]) * 0.0625h) * half4(
+                        half(int((b0 & 0xFu) | (((h0 >> 2) & 3u) << 4)) - 32),
+                        half(int((b1 & 0xFu) | (((h1 >> 2) & 3u) << 4)) - 32),
+                        half(int((b2 & 0xFu) | (((h2 >> 2) & 3u) << 4)) - 32),
+                        half(int((b3 & 0xFu) | (((h3 >> 2) & 3u) << 4)) - 32)
+                    );
+                    const half4 w2 = (half(sc[4]) * 0.0625h) * half4(
+                        half(int((a0 >> 4) | (((h0 >> 4) & 3u) << 4)) - 32),
+                        half(int((a1 >> 4) | (((h1 >> 4) & 3u) << 4)) - 32),
+                        half(int((a2 >> 4) | (((h2 >> 4) & 3u) << 4)) - 32),
+                        half(int((a3 >> 4) | (((h3 >> 4) & 3u) << 4)) - 32)
+                    );
+                    const half4 w3 = (half(sc[6]) * 0.0625h) * half4(
+                        half(int((b0 >> 4) | (((h0 >> 6) & 3u) << 4)) - 32),
+                        half(int((b1 >> 4) | (((h1 >> 6) & 3u) << 4)) - 32),
+                        half(int((b2 >> 4) | (((h2 >> 6) & 3u) << 4)) - 32),
+                        half(int((b3 >> 4) | (((h3 >> 6) & 3u) << 4)) - 32)
+                    );
+                    const half4 acc0 = fma(w0, s_x[0][sx], fma(w1, s_x[0][sx + 8u], fma(w2, s_x[0][sx + 16u], w3 * s_x[0][sx + 24u])));
+                    const half4 acc1 = fma(w0, s_x[1][sx], fma(w1, s_x[1][sx + 8u], fma(w2, s_x[1][sx + 16u], w3 * s_x[1][sx + 24u])));
+                    const half4 acc2 = fma(w0, s_x[2][sx], fma(w1, s_x[2][sx + 8u], fma(w2, s_x[2][sx + 16u], w3 * s_x[2][sx + 24u])));
+                    const half4 acc3 = fma(w0, s_x[3][sx], fma(w1, s_x[3][sx + 8u], fma(w2, s_x[3][sx + 16u], w3 * s_x[3][sx + 24u])));
+                    const half4 acc4 = fma(w0, s_x[4][sx], fma(w1, s_x[4][sx + 8u], fma(w2, s_x[4][sx + 16u], w3 * s_x[4][sx + 24u])));
+                    const half4 acc5 = fma(w0, s_x[5][sx], fma(w1, s_x[5][sx + 8u], fma(w2, s_x[5][sx + 16u], w3 * s_x[5][sx + 24u])));
+                    s0 = fma(d256, float(acc0.x) + float(acc0.y) + float(acc0.z) + float(acc0.w), s0);
+                    s1 = fma(d256, float(acc1.x) + float(acc1.y) + float(acc1.z) + float(acc1.w), s1);
+                    s2 = fma(d256, float(acc2.x) + float(acc2.y) + float(acc2.z) + float(acc2.w), s2);
+                    s3 = fma(d256, float(acc3.x) + float(acc3.y) + float(acc3.z) + float(acc3.w), s3);
+                    s4 = fma(d256, float(acc4.x) + float(acc4.y) + float(acc4.z) + float(acc4.w), s4);
+                    s5 = fma(d256, float(acc5.x) + float(acc5.y) + float(acc5.z) + float(acc5.w), s5);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        s0 = reduce_team8(s0);
+        s1 = reduce_team8(s1);
+        s2 = reduce_team8(s2);
+        s3 = reduce_team8(s3);
+        s4 = reduce_team8(s4);
+        s5 = reduce_team8(s5);
+        if (valid && sub == 0) {
+            out[row] = s0;
+            out[p.n + row] = s1;
+            out[2u * p.n + row] = s2;
+            out[3u * p.n + row] = s3;
+            out[4u * p.n + row] = s4;
+            if (5u < p.m) { out[5u * p.n + row] = s5; }
+        }
+    } else {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        for (uint ibl = 0; ibl < nb; ++ibl) {
+            const uint base4 = ibl << 6;
+            s_x[r_tid][c_tid] = half4(x4[r_tid * k4 + base4 + c_tid]) * 0.0625h;
+            s_x[r_tid + 2u][c_tid] = half4(x4[(r_tid + 2u) * k4 + base4 + c_tid]) * 0.0625h;
+            s_x[r_tid + 4u][c_tid] = half4(x4[(r_tid + 4u) * k4 + base4 + c_tid]) * 0.0625h;
+            if (r_tid + 6u < p.m) {
+                s_x[r_tid + 6u][c_tid] = half4(x4[(r_tid + 6u) * k4 + base4 + c_tid]) * 0.0625h;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (valid) {
+                device const block_q6_K * blk = w_row + ibl;
+                const float d256 = float(blk->d) * 256.0f;
+                #pragma clang loop unroll(full)
+                for (uint half_idx = 0; half_idx < 2; ++half_idx) {
+                    const uint sx = (half_idx << 5) + sub;
+                    device const uchar * ql = blk->ql + (half_idx << 6) + l;
+                    device const uchar * qh = blk->qh + (half_idx << 5) + l;
+                    device const int8_t * sc = blk->scales + (half_idx << 3) + is;
+                    const uchar a0 = ql[0], a1 = ql[1], a2 = ql[2], a3 = ql[3];
+                    const uchar b0 = ql[32], b1 = ql[33], b2 = ql[34], b3 = ql[35];
+                    const uchar h0 = qh[0], h1 = qh[1], h2 = qh[2], h3 = qh[3];
+
+                    const half4 w0 = (half(sc[0]) * 0.0625h) * half4(
+                        half(int((a0 & 0xFu) | ((h0 & 3u) << 4)) - 32),
+                        half(int((a1 & 0xFu) | ((h1 & 3u) << 4)) - 32),
+                        half(int((a2 & 0xFu) | ((h2 & 3u) << 4)) - 32),
+                        half(int((a3 & 0xFu) | ((h3 & 3u) << 4)) - 32)
+                    );
+                    const half4 w1 = (half(sc[2]) * 0.0625h) * half4(
+                        half(int((b0 & 0xFu) | (((h0 >> 2) & 3u) << 4)) - 32),
+                        half(int((b1 & 0xFu) | (((h1 >> 2) & 3u) << 4)) - 32),
+                        half(int((b2 & 0xFu) | (((h2 >> 2) & 3u) << 4)) - 32),
+                        half(int((b3 & 0xFu) | (((h3 >> 2) & 3u) << 4)) - 32)
+                    );
+                    const half4 w2 = (half(sc[4]) * 0.0625h) * half4(
+                        half(int((a0 >> 4) | (((h0 >> 4) & 3u) << 4)) - 32),
+                        half(int((a1 >> 4) | (((h1 >> 4) & 3u) << 4)) - 32),
+                        half(int((a2 >> 4) | (((h2 >> 4) & 3u) << 4)) - 32),
+                        half(int((a3 >> 4) | (((h3 >> 4) & 3u) << 4)) - 32)
+                    );
+                    const half4 w3 = (half(sc[6]) * 0.0625h) * half4(
+                        half(int((b0 >> 4) | (((h0 >> 6) & 3u) << 4)) - 32),
+                        half(int((b1 >> 4) | (((h1 >> 6) & 3u) << 4)) - 32),
+                        half(int((b2 >> 4) | (((h2 >> 6) & 3u) << 4)) - 32),
+                        half(int((b3 >> 4) | (((h3 >> 6) & 3u) << 4)) - 32)
+                    );
+                    const half4 acc0 = fma(w0, s_x[0][sx], fma(w1, s_x[0][sx + 8u], fma(w2, s_x[0][sx + 16u], w3 * s_x[0][sx + 24u])));
+                    const half4 acc1 = fma(w0, s_x[1][sx], fma(w1, s_x[1][sx + 8u], fma(w2, s_x[1][sx + 16u], w3 * s_x[1][sx + 24u])));
+                    const half4 acc2 = fma(w0, s_x[2][sx], fma(w1, s_x[2][sx + 8u], fma(w2, s_x[2][sx + 16u], w3 * s_x[2][sx + 24u])));
+                    const half4 acc3 = fma(w0, s_x[3][sx], fma(w1, s_x[3][sx + 8u], fma(w2, s_x[3][sx + 16u], w3 * s_x[3][sx + 24u])));
+                    const half4 acc4 = fma(w0, s_x[4][sx], fma(w1, s_x[4][sx + 8u], fma(w2, s_x[4][sx + 16u], w3 * s_x[4][sx + 24u])));
+                    const half4 acc5 = fma(w0, s_x[5][sx], fma(w1, s_x[5][sx + 8u], fma(w2, s_x[5][sx + 16u], w3 * s_x[5][sx + 24u])));
+                    const half4 acc6 = fma(w0, s_x[6][sx], fma(w1, s_x[6][sx + 8u], fma(w2, s_x[6][sx + 16u], w3 * s_x[6][sx + 24u])));
+                    const half4 acc7 = fma(w0, s_x[7][sx], fma(w1, s_x[7][sx + 8u], fma(w2, s_x[7][sx + 16u], w3 * s_x[7][sx + 24u])));
+                    s0 = fma(d256, float(acc0.x) + float(acc0.y) + float(acc0.z) + float(acc0.w), s0);
+                    s1 = fma(d256, float(acc1.x) + float(acc1.y) + float(acc1.z) + float(acc1.w), s1);
+                    s2 = fma(d256, float(acc2.x) + float(acc2.y) + float(acc2.z) + float(acc2.w), s2);
+                    s3 = fma(d256, float(acc3.x) + float(acc3.y) + float(acc3.z) + float(acc3.w), s3);
+                    s4 = fma(d256, float(acc4.x) + float(acc4.y) + float(acc4.z) + float(acc4.w), s4);
+                    s5 = fma(d256, float(acc5.x) + float(acc5.y) + float(acc5.z) + float(acc5.w), s5);
+                    s6 = fma(d256, float(acc6.x) + float(acc6.y) + float(acc6.z) + float(acc6.w), s6);
+                    s7 = fma(d256, float(acc7.x) + float(acc7.y) + float(acc7.z) + float(acc7.w), s7);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        s0 = reduce_team8(s0);
+        s1 = reduce_team8(s1);
+        s2 = reduce_team8(s2);
+        s3 = reduce_team8(s3);
+        s4 = reduce_team8(s4);
+        s5 = reduce_team8(s5);
+        s6 = reduce_team8(s6);
+        s7 = reduce_team8(s7);
+        if (valid && sub == 0) {
+            out[row] = s0;
+            out[p.n + row] = s1;
+            out[2u * p.n + row] = s2;
+            out[3u * p.n + row] = s3;
+            out[4u * p.n + row] = s4;
+            out[5u * p.n + row] = s5;
+            out[6u * p.n + row] = s6;
+            if (7u < p.m) { out[7u * p.n + row] = s7; }
+        }
+    }
+}
+
+struct GemmQ6SubsetParams {
+    uint m;
+    uint n_cols;
+    uint k;
+    uint leading;
+    uint trailing;
+};
+
+kernel void gemm_q6_k_multi_subset(
+    constant GemmQ6SubsetParams & p [[buffer(0)]],
+    device const block_q6_K * weights [[buffer(1)]],
+    device const float4 * x4 [[buffer(2)]],
+    device float * out [[buffer(3)]],
+    uint tgp [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half4 s_x[8][64];
+
+    const uint team = lane >> 3;
+    const uint sub = lane & 7u;
+    const uint col = tgp * 16u + sg * 4u + team;
+    const bool valid = col < p.n_cols;
+    const uint nb = p.k >> 8;
+    const uint k4 = p.k >> 2;
+    const uint l = sub << 2;
+    const uint is = l >> 4;
+    const uint r_tid = tid >> 6;
+    const uint c_tid = tid & 63u;
+    const uint weight_row = (col < p.leading) ? col : (col - p.leading + p.trailing);
+    device const block_q6_K * w_row = valid ? (weights + ulong(weight_row) * ulong(nb)) : weights;
+
+    if (p.m <= 4u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (uint ibl = 0; ibl < nb; ++ibl) {
+            const uint base4 = ibl << 6;
+            if (r_tid < p.m) {
+                s_x[r_tid][c_tid] = half4(x4[r_tid * k4 + base4 + c_tid]) * 0.0625h;
+            }
+            if (r_tid + 2u < p.m) {
+                s_x[r_tid + 2u][c_tid] = half4(x4[(r_tid + 2u) * k4 + base4 + c_tid]) * 0.0625h;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (valid) {
+                device const block_q6_K * blk = w_row + ibl;
+                const float d256 = float(blk->d) * 256.0f;
+                #pragma clang loop unroll(full)
+                for (uint half_idx = 0; half_idx < 2; ++half_idx) {
+                    const uint sx = (half_idx << 5) + sub;
+                    device const uchar * ql = blk->ql + (half_idx << 6) + l;
+                    device const uchar * qh = blk->qh + (half_idx << 5) + l;
+                    device const int8_t * sc = blk->scales + (half_idx << 3) + is;
+                    const uchar a0 = ql[0], a1 = ql[1], a2 = ql[2], a3 = ql[3];
+                    const uchar b0 = ql[32], b1 = ql[33], b2 = ql[34], b3 = ql[35];
+                    const uchar h0 = qh[0], h1 = qh[1], h2 = qh[2], h3 = qh[3];
+
+                    const half4 w0 = (half(sc[0]) * 0.0625h) * half4(
+                        half(int((a0 & 0xFu) | ((h0 & 3u) << 4)) - 32),
+                        half(int((a1 & 0xFu) | ((h1 & 3u) << 4)) - 32),
+                        half(int((a2 & 0xFu) | ((h2 & 3u) << 4)) - 32),
+                        half(int((a3 & 0xFu) | ((h3 & 3u) << 4)) - 32)
+                    );
+                    const half4 w1 = (half(sc[2]) * 0.0625h) * half4(
+                        half(int((b0 & 0xFu) | (((h0 >> 2) & 3u) << 4)) - 32),
+                        half(int((b1 & 0xFu) | (((h1 >> 2) & 3u) << 4)) - 32),
+                        half(int((b2 & 0xFu) | (((h2 >> 2) & 3u) << 4)) - 32),
+                        half(int((b3 & 0xFu) | (((h3 >> 2) & 3u) << 4)) - 32)
+                    );
+                    const half4 w2 = (half(sc[4]) * 0.0625h) * half4(
+                        half(int((a0 >> 4) | (((h0 >> 4) & 3u) << 4)) - 32),
+                        half(int((a1 >> 4) | (((h1 >> 4) & 3u) << 4)) - 32),
+                        half(int((a2 >> 4) | (((h2 >> 4) & 3u) << 4)) - 32),
+                        half(int((a3 >> 4) | (((h3 >> 4) & 3u) << 4)) - 32)
+                    );
+                    const half4 w3 = (half(sc[6]) * 0.0625h) * half4(
+                        half(int((b0 >> 4) | (((h0 >> 6) & 3u) << 4)) - 32),
+                        half(int((b1 >> 4) | (((h1 >> 6) & 3u) << 4)) - 32),
+                        half(int((b2 >> 4) | (((h2 >> 6) & 3u) << 4)) - 32),
+                        half(int((b3 >> 4) | (((h3 >> 6) & 3u) << 4)) - 32)
+                    );
+                    const half4 acc0 = fma(w0, s_x[0][sx], fma(w1, s_x[0][sx + 8u], fma(w2, s_x[0][sx + 16u], w3 * s_x[0][sx + 24u])));
+                    const half4 acc1 = fma(w0, s_x[1][sx], fma(w1, s_x[1][sx + 8u], fma(w2, s_x[1][sx + 16u], w3 * s_x[1][sx + 24u])));
+                    const half4 acc2 = fma(w0, s_x[2][sx], fma(w1, s_x[2][sx + 8u], fma(w2, s_x[2][sx + 16u], w3 * s_x[2][sx + 24u])));
+                    const half4 acc3 = fma(w0, s_x[3][sx], fma(w1, s_x[3][sx + 8u], fma(w2, s_x[3][sx + 16u], w3 * s_x[3][sx + 24u])));
+                    s0 = fma(d256, float(acc0.x + acc0.y) + float(acc0.z + acc0.w), s0);
+                    s1 = fma(d256, float(acc1.x + acc1.y) + float(acc1.z + acc1.w), s1);
+                    s2 = fma(d256, float(acc2.x + acc2.y) + float(acc2.z + acc2.w), s2);
+                    s3 = fma(d256, float(acc3.x + acc3.y) + float(acc3.z + acc3.w), s3);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        s0 = reduce_team8(s0);
+        s1 = reduce_team8(s1);
+        s2 = reduce_team8(s2);
+        s3 = reduce_team8(s3);
+        if (valid && sub == 0) {
+            out[col] = s0;
+            if (1u < p.m) { out[p.n_cols + col] = s1; }
+            if (2u < p.m) { out[2u * p.n_cols + col] = s2; }
+            if (3u < p.m) { out[3u * p.n_cols + col] = s3; }
         }
     } else if (p.m <= 6u) {
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
@@ -1188,12 +1461,96 @@ kernel void gemm_q6_k_multi(
         s4 = reduce_team8(s4);
         s5 = reduce_team8(s5);
         if (valid && sub == 0) {
-            out[row] = s0;
-            out[p.n + row] = s1;
-            out[2u * p.n + row] = s2;
-            out[3u * p.n + row] = s3;
-            out[4u * p.n + row] = s4;
-            if (5u < p.m) { out[5u * p.n + row] = s5; }
+            out[col] = s0;
+            out[p.n_cols + col] = s1;
+            out[2u * p.n_cols + col] = s2;
+            out[3u * p.n_cols + col] = s3;
+            out[4u * p.n_cols + col] = s4;
+            if (5u < p.m) { out[5u * p.n_cols + col] = s5; }
+        }
+    } else if (p.m == 7u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+        for (uint ibl = 0; ibl < nb; ++ibl) {
+            const uint base4 = ibl << 6;
+            s_x[r_tid][c_tid] = half4(x4[r_tid * k4 + base4 + c_tid]) * 0.0625h;
+            s_x[r_tid + 2u][c_tid] = half4(x4[(r_tid + 2u) * k4 + base4 + c_tid]) * 0.0625h;
+            s_x[r_tid + 4u][c_tid] = half4(x4[(r_tid + 4u) * k4 + base4 + c_tid]) * 0.0625h;
+            if (r_tid == 0u) {
+                s_x[6u][c_tid] = half4(x4[6u * k4 + base4 + c_tid]) * 0.0625h;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (valid) {
+                device const block_q6_K * blk = w_row + ibl;
+                const float d256 = float(blk->d) * 256.0f;
+                #pragma clang loop unroll(full)
+                for (uint half_idx = 0; half_idx < 2; ++half_idx) {
+                    const uint sx = (half_idx << 5) + sub;
+                    device const uchar * ql = blk->ql + (half_idx << 6) + l;
+                    device const uchar * qh = blk->qh + (half_idx << 5) + l;
+                    device const int8_t * sc = blk->scales + (half_idx << 3) + is;
+                    const uchar a0 = ql[0], a1 = ql[1], a2 = ql[2], a3 = ql[3];
+                    const uchar b0 = ql[32], b1 = ql[33], b2 = ql[34], b3 = ql[35];
+                    const uchar h0 = qh[0], h1 = qh[1], h2 = qh[2], h3 = qh[3];
+
+                    const half4 w0 = (half(sc[0]) * 0.0625h) * half4(
+                        half(int((a0 & 0xFu) | ((h0 & 3u) << 4)) - 32),
+                        half(int((a1 & 0xFu) | ((h1 & 3u) << 4)) - 32),
+                        half(int((a2 & 0xFu) | ((h2 & 3u) << 4)) - 32),
+                        half(int((a3 & 0xFu) | ((h3 & 3u) << 4)) - 32)
+                    );
+                    const half4 w1 = (half(sc[2]) * 0.0625h) * half4(
+                        half(int((b0 & 0xFu) | (((h0 >> 2) & 3u) << 4)) - 32),
+                        half(int((b1 & 0xFu) | (((h1 >> 2) & 3u) << 4)) - 32),
+                        half(int((b2 & 0xFu) | (((h2 >> 2) & 3u) << 4)) - 32),
+                        half(int((b3 & 0xFu) | (((h3 >> 2) & 3u) << 4)) - 32)
+                    );
+                    const half4 w2 = (half(sc[4]) * 0.0625h) * half4(
+                        half(int((a0 >> 4) | (((h0 >> 4) & 3u) << 4)) - 32),
+                        half(int((a1 >> 4) | (((h1 >> 4) & 3u) << 4)) - 32),
+                        half(int((a2 >> 4) | (((h2 >> 4) & 3u) << 4)) - 32),
+                        half(int((a3 >> 4) | (((h3 >> 4) & 3u) << 4)) - 32)
+                    );
+                    const half4 w3 = (half(sc[6]) * 0.0625h) * half4(
+                        half(int((b0 >> 4) | (((h0 >> 6) & 3u) << 4)) - 32),
+                        half(int((b1 >> 4) | (((h1 >> 6) & 3u) << 4)) - 32),
+                        half(int((b2 >> 4) | (((h2 >> 6) & 3u) << 4)) - 32),
+                        half(int((b3 >> 4) | (((h3 >> 6) & 3u) << 4)) - 32)
+                    );
+                    const half4 acc0 = fma(w0, s_x[0][sx], fma(w1, s_x[0][sx + 8u], fma(w2, s_x[0][sx + 16u], w3 * s_x[0][sx + 24u])));
+                    const half4 acc1 = fma(w0, s_x[1][sx], fma(w1, s_x[1][sx + 8u], fma(w2, s_x[1][sx + 16u], w3 * s_x[1][sx + 24u])));
+                    const half4 acc2 = fma(w0, s_x[2][sx], fma(w1, s_x[2][sx + 8u], fma(w2, s_x[2][sx + 16u], w3 * s_x[2][sx + 24u])));
+                    const half4 acc3 = fma(w0, s_x[3][sx], fma(w1, s_x[3][sx + 8u], fma(w2, s_x[3][sx + 16u], w3 * s_x[3][sx + 24u])));
+                    const half4 acc4 = fma(w0, s_x[4][sx], fma(w1, s_x[4][sx + 8u], fma(w2, s_x[4][sx + 16u], w3 * s_x[4][sx + 24u])));
+                    const half4 acc5 = fma(w0, s_x[5][sx], fma(w1, s_x[5][sx + 8u], fma(w2, s_x[5][sx + 16u], w3 * s_x[5][sx + 24u])));
+                    const half4 acc6 = fma(w0, s_x[6][sx], fma(w1, s_x[6][sx + 8u], fma(w2, s_x[6][sx + 16u], w3 * s_x[6][sx + 24u])));
+                    s0 = fma(d256, float(acc0.x + acc0.y) + float(acc0.z + acc0.w), s0);
+                    s1 = fma(d256, float(acc1.x + acc1.y) + float(acc1.z + acc1.w), s1);
+                    s2 = fma(d256, float(acc2.x + acc2.y) + float(acc2.z + acc2.w), s2);
+                    s3 = fma(d256, float(acc3.x + acc3.y) + float(acc3.z + acc3.w), s3);
+                    s4 = fma(d256, float(acc4.x + acc4.y) + float(acc4.z + acc4.w), s4);
+                    s5 = fma(d256, float(acc5.x + acc5.y) + float(acc5.z + acc5.w), s5);
+                    s6 = fma(d256, float(acc6.x + acc6.y) + float(acc6.z + acc6.w), s6);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        s0 = reduce_team8(s0);
+        s1 = reduce_team8(s1);
+        s2 = reduce_team8(s2);
+        s3 = reduce_team8(s3);
+        s4 = reduce_team8(s4);
+        s5 = reduce_team8(s5);
+        s6 = reduce_team8(s6);
+        if (valid && sub == 0) {
+            out[col] = s0;
+            out[p.n_cols + col] = s1;
+            out[2u * p.n_cols + col] = s2;
+            out[3u * p.n_cols + col] = s3;
+            out[4u * p.n_cols + col] = s4;
+            out[5u * p.n_cols + col] = s5;
+            out[6u * p.n_cols + col] = s6;
         }
     } else {
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
@@ -1274,14 +1631,14 @@ kernel void gemm_q6_k_multi(
         s6 = reduce_team8(s6);
         s7 = reduce_team8(s7);
         if (valid && sub == 0) {
-            out[row] = s0;
-            out[p.n + row] = s1;
-            out[2u * p.n + row] = s2;
-            out[3u * p.n + row] = s3;
-            out[4u * p.n + row] = s4;
-            out[5u * p.n + row] = s5;
-            out[6u * p.n + row] = s6;
-            if (7u < p.m) { out[7u * p.n + row] = s7; }
+            out[col] = s0;
+            out[p.n_cols + col] = s1;
+            out[2u * p.n_cols + col] = s2;
+            out[3u * p.n_cols + col] = s3;
+            out[4u * p.n_cols + col] = s4;
+            out[5u * p.n_cols + col] = s5;
+            out[6u * p.n_cols + col] = s6;
+            if (7u < p.m) { out[7u * p.n_cols + col] = s7; }
         }
     }
 }

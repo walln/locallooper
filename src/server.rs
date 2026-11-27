@@ -214,9 +214,27 @@ fn handle_connection(stream: &mut TcpStream, state: &mut EngineState) -> Result<
                 "kv_mode".to_string(),
                 JsonValue::String(format!("{:?}", state.target.kv_mode())),
             );
+            let (live_pages, cap_pages) = state.target.kv_pool_stats();
+            let (pc_entries, pc_bytes) = state.prefix_cache.stats();
             obj.insert(
                 "kv_cache_mib".to_string(),
                 JsonValue::Number((state.target.kv_cache_bytes() as f64) / (1024.0 * 1024.0)),
+            );
+            obj.insert(
+                "kv_pool_live_pages".to_string(),
+                JsonValue::Number(live_pages as f64),
+            );
+            obj.insert(
+                "kv_pool_capacity_pages".to_string(),
+                JsonValue::Number(cap_pages as f64),
+            );
+            obj.insert(
+                "prefix_cache_entries".to_string(),
+                JsonValue::Number(pc_entries as f64),
+            );
+            obj.insert(
+                "prefix_cache_mib".to_string(),
+                JsonValue::Number((pc_bytes as f64) / (1024.0 * 1024.0)),
             );
             obj.insert(
                 "max_ctx".to_string(),
@@ -449,27 +467,34 @@ fn handle_chat_completions(
     let mut cur_off = cached_tokens;
     if let Some(sys_end) = sys_boundary {
         let sys_segs = slice_prompt_segments(&owned_segments, &encoded_images, cur_off, sys_end);
-        if let Some(ref dr) = state.drafter {
+        if let Some(ref mut dr) = state.drafter {
             let _ = dr.prefill_pair_segments(&mut state.target, &sys_segs)?;
         } else {
             let _ = state.target.prefill_segments(&sys_segs)?;
         }
         state.prefix_cache.save_checkpoint(
             &prompt_keys[..sys_end],
-            &state.target,
+            &mut state.target,
             state.drafter.as_ref(),
         );
         cur_off = sys_end;
     }
 
     let suffix_segs = slice_prompt_segments(&owned_segments, &encoded_images, cur_off, prompt_len);
-    let greedy_first = if let Some(ref dr) = state.drafter {
+    let greedy_first = if let Some(ref mut dr) = state.drafter {
         let (ft, _, _) = dr.prefill_pair_segments(&mut state.target, &suffix_segs)?;
         ft
     } else {
         let (ft, _) = state.target.prefill_segments(&suffix_segs)?;
         ft
     };
+    if prompt_len >= 64 && prompt_len > cached_tokens + 32 {
+        state.prefix_cache.save_checkpoint(
+            &prompt_keys,
+            &mut state.target,
+            state.drafter.as_ref(),
+        );
+    }
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
 
     let mut sampler = Sampler::new(SamplingParams {
@@ -635,7 +660,7 @@ fn handle_chat_completions(
             if process_token(cur_tok, vocab)? {
                 for _ in 1..max_tokens {
                     let pos0 = state.target.pos();
-                    let next_tok = if let Some(dr) = drafter_opt.as_ref() {
+                    let next_tok = if let Some(dr) = drafter_opt.as_mut() {
                         let (greedy_next, _) = state.target.forward_token_capture(cur_tok, true)?;
                         let _ = dr.inject_context(&state.target, pos0, 1, 1)?;
                         if sampler.is_greedy() {
@@ -729,7 +754,7 @@ fn handle_chat_completions(
     if let Some(&last_tok) = emitted_tokens.last() {
         if state.target.pos() + 1 == live_keys.len() && state.target.pos() < state.target.max_ctx() {
             let pos0 = state.target.pos();
-            if let Some(ref dr) = state.drafter {
+            if let Some(ref mut dr) = state.drafter {
                 let _ = state.target.forward_token_capture(last_tok, false)?;
                 let _ = dr.inject_context(&state.target, pos0, 1, 1)?;
             } else {

@@ -19,6 +19,8 @@ struct AttnPrepParams {
     uint has_dyn;
     float tau;
     float inv_sqrt_scale;
+    uint is_swa;
+    uint global_idx;
 };
 
 struct PostAttnMixParams {
@@ -46,11 +48,20 @@ struct CtrlApplyParams {
     uint is_swa;
 };
 
+struct RmsNormCtrlParams {
+    uint d;
+    uint m;
+    uint n_slices;
+    uint single_weight;
+    uint n_parts;
+};
+
 struct AttnDecodeParams {
     uint pos;
     uint capacity;
     uint is_swa;
     float scale;
+    uint global_idx;
 };
 
 struct AttnSplitParams {
@@ -59,12 +70,18 @@ struct AttnSplitParams {
     uint is_swa;
     uint n_splits;
     float scale;
+    uint global_idx;
 };
 
 struct AttnMergeParams {
     uint n_splits;
     uint apply_inv_wht;
 };
+
+inline ulong paged_kv_row(device const uint * page_table, uint global_idx, uint kh, uint pos) {
+    const uint phys_page = page_table[pos >> 5];
+    return (((ulong(phys_page) * 8ul + ulong(global_idx)) * 8ul + ulong(kh)) * 32ul) + ulong(pos & 31u);
+}
 
 inline float4 turbo_sign4(ushort lane) {
     const uint base = uint(lane) << 2;
@@ -390,6 +407,36 @@ kernel void control_down_q8_batched(
     }
 }
 
+kernel void rms_norm_ctrl_finish_f32(
+    constant RmsNormCtrlParams & p [[buffer(0)]],
+    device const float * out_sq_partials [[buffer(1)]],
+    device const float4 * w0 [[buffer(2)]],
+    device const float4 * w1 [[buffer(3)]],
+    device const float4 * w2 [[buffer(4)]],
+    device float4 * data [[buffer(5)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    const uint chunk = tgp.x;
+    const uint tok = tgp.y;
+    const uint slice = tgp.z;
+    const uint d4 = p.d >> 2;
+    const uint i = chunk * 32u + lane;
+    const uint row = slice * p.m + tok;
+    device const float * parts = out_sq_partials + row * p.n_parts;
+    float sq = parts[lane] + parts[lane + 32u] + parts[lane + 64u] + parts[lane + 96u];
+    if (p.n_parts == 144u) {
+        if (lane < 16u) {
+            sq += parts[lane + 128u];
+        }
+    } else {
+        sq += parts[lane + 128u] + parts[lane + 160u] + parts[lane + 192u] + parts[lane + 224u] + parts[lane + 256u];
+    }
+    const float inv = rsqrt(simd_sum(sq) / float(p.d) + 1.0e-6f);
+    device const float4 * nw = (p.single_weight != 0u || slice == 0u) ? w0 : ((slice == 1u) ? w1 : w2);
+    data[row * d4 + i] = data[row * d4 + i] * inv * nw[i];
+}
+
 kernel void control_apply_q8_batched(
     constant CtrlApplyParams & p [[buffer(0)]],
     device const block_q8_0 * wg0 [[buffer(1)]],
@@ -402,58 +449,63 @@ kernel void control_apply_q8_batched(
     device const float * cur_base [[buffer(8)]],
     device const float * msg_base [[buffer(9)]],
     device float * out_base [[buffer(10)]],
+    device float * out_sq_partials [[buffer(11)]],
     uint2 tgp [[threadgroup_position_in_grid]],
-    ushort tid [[thread_index_in_threadgroup]],
-    ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
     const uint j = tgp.y;
     threadgroup float4 s_gate[16];
-    if (tid < 16) {
-        s_gate[tid] = gate_base[j * 16u + tid];
+    if (lane < 16u) {
+        s_gate[lane] = gate_base[j * 16u + lane];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint row = tgp.x * 16u + sg * 8u + (lane >> 2);
-    if (row >= p.n) {
-        return;
-    }
+    const uint row = tgp.x * 8u + (lane >> 2);
     const uint sub = lane & 3u;
-    const uint b = sub >> 1;
-    const uint half_b = sub & 1u;
-    const uint nb = p.k >> 5;
-    device const block_q8_0 * w_gain = (j == 0u) ? wg0 : ((j == 1u) ? wg1 : wg2);
-    device const block_q8_0 * w_forget = (j == 0u) ? wf0 : ((j == 1u) ? wf1 : wf2);
-    device const block_q8_0 * bg = w_gain + row * nb + b;
-    device const block_q8_0 * bf = w_forget + row * nb + b;
-    device const char2 * qg = (device const char2 *)bg->qs + (half_b << 3);
-    device const char2 * qf = (device const char2 *)bf->qs + (half_b << 3);
+    float y_sq = 0.0f;
+    if (row < p.n) {
+        const uint b = sub >> 1;
+        const uint half_b = sub & 1u;
+        const uint nb = p.k >> 5;
+        device const block_q8_0 * w_gain = (j == 0u) ? wg0 : ((j == 1u) ? wg1 : wg2);
+        device const block_q8_0 * w_forget = (j == 0u) ? wf0 : ((j == 1u) ? wf1 : wf2);
+        device const block_q8_0 * bg = w_gain + row * nb + b;
+        device const block_q8_0 * bf = w_forget + row * nb + b;
+        device const char2 * qg = (device const char2 *)bg->qs + (half_b << 3);
+        device const char2 * qf = (device const char2 *)bf->qs + (half_b << 3);
 
-    float g_acc = 0.0f;
-    float f_acc = 0.0f;
-    #pragma clang loop unroll(full)
-    for (uint i = 0; i < 4; ++i) {
-        const float4 xv = s_gate[(b << 3) + (half_b << 2) + i];
-        char2 ga = qg[2 * i];
-        char2 gb = qg[2 * i + 1];
-        g_acc += dot(float4(float(ga.x), float(ga.y), float(gb.x), float(gb.y)), xv);
-        char2 fa = qf[2 * i];
-        char2 fb = qf[2 * i + 1];
-        f_acc += dot(float4(float(fa.x), float(fa.y), float(fb.x), float(fb.y)), xv);
+        float g_acc = 0.0f;
+        float f_acc = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i) {
+            const float4 xv = s_gate[(b << 3) + (half_b << 2) + i];
+            char2 ga = qg[2 * i];
+            char2 gb = qg[2 * i + 1];
+            g_acc += dot(float4(float(ga.x), float(ga.y), float(gb.x), float(gb.y)), xv);
+            char2 fa = qf[2 * i];
+            char2 fb = qf[2 * i + 1];
+            f_acc += dot(float4(float(fa.x), float(fa.y), float(fb.x), float(fb.y)), xv);
+        }
+        float gain = float(bg->d) * g_acc;
+        float forget = float(bf->d) * f_acc;
+        gain += simd_shuffle_down(gain, 2);
+        gain += simd_shuffle_down(gain, 1);
+        forget += simd_shuffle_down(forget, 2);
+        forget += simd_shuffle_down(forget, 1);
+
+        if (sub == 0u) {
+            const uint cur_idx = p.is_swa ? 0u : j;
+            const float x = cur_base[cur_idx * p.n + row];
+            const float forgotten = precise::tanh(forget) * x;
+            const float gained = precise::tanh(gain) * msg_base[j * p.n + row];
+            const float y = (x - forgotten) + gained;
+            out_base[j * p.n + row] = y;
+            y_sq = y * y;
+        }
     }
-    float gain = float(bg->d) * g_acc;
-    float forget = float(bf->d) * f_acc;
-    gain += simd_shuffle_down(gain, 2);
-    gain += simd_shuffle_down(gain, 1);
-    forget += simd_shuffle_down(forget, 2);
-    forget += simd_shuffle_down(forget, 1);
-
-    if (sub == 0) {
-        const uint cur_idx = p.is_swa ? 0u : j;
-        const float x = cur_base[cur_idx * p.n + row];
-        const float forgotten = precise::tanh(forget) * x;
-        const float gained = precise::tanh(gain) * msg_base[j * p.n + row];
-        out_base[j * p.n + row] = (x - forgotten) + gained;
+    const float sg_sq = simd_sum(y_sq);
+    if (lane == 0u) {
+        out_sq_partials[j * 288u + tgp.x] = sg_sq;
     }
 }
 
@@ -475,6 +527,7 @@ kernel void attn_prep_f32(
     device float * v_state [[buffer(14)]],
     device half4 * k_cache [[buffer(15)]],
     device half4 * v_cache [[buffer(16)]],
+    device const uint * page_table [[buffer(17)]],
     uint tgp [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
@@ -546,7 +599,9 @@ kernel void attn_prep_f32(
     const float v_inv = rsqrt(simd_sum(dot(v_out, v_out)) / 128.0f + 1.0e-6f);
     v_out *= v_inv;
 
-    const uint dst = (kh * p.capacity + p.slot_pos) * 32u + lane;
+    const ulong dst = (p.is_swa != 0u)
+        ? (ulong(kh * p.capacity + p.slot_pos) * 32ul + ulong(lane))
+        : (paged_kv_row(page_table, p.global_idx, kh, p.slot_pos) * 32ul + ulong(lane));
     k_cache[dst] = half4(k_out);
     v_cache[dst] = half4(v_out);
 }
@@ -570,6 +625,7 @@ kernel void attn_prep_turbo_f32(
     device block_q8_0 * k_cache_q8 [[buffer(15)]],
     device uchar * v_cache_t3 [[buffer(16)]],
     device half * v_scales_t3 [[buffer(17)]],
+    device const uint * page_table [[buffer(18)]],
     uint tgp [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
@@ -645,8 +701,8 @@ kernel void attn_prep_turbo_f32(
     amax = max(amax, simd_shuffle_xor(amax, 1));
     const float k_d = amax / 127.0f;
     const float k_inv_d = (k_d > 0.0f) ? (1.0f / k_d) : 0.0f;
-    const uint row_idx = kh * p.capacity + p.slot_pos;
-    device block_q8_0 * k_blk = k_cache_q8 + row_idx * 4u + (lane >> 3);
+    const ulong row_idx = paged_kv_row(page_table, p.global_idx, kh, p.slot_pos);
+    device block_q8_0 * k_blk = k_cache_q8 + row_idx * 4ul + ulong(lane >> 3);
     const uint sub = lane & 7u;
     if (sub == 0u) {
         k_blk->d = half(k_d);
@@ -670,7 +726,7 @@ kernel void attn_prep_turbo_f32(
     const uint hi12 = simd_shuffle_down(bits12, 1);
     if ((lane & 1u) == 0u) {
         const uint packed24 = bits12 | (hi12 << 12);
-        device uchar * v_row = v_cache_t3 + row_idx * 48u + (lane >> 1) * 3u;
+        device uchar * v_row = v_cache_t3 + row_idx * 48ul + ulong((lane >> 1) * 3u);
         v_row[0] = uchar(packed24 & 0xFFu);
         v_row[1] = uchar((packed24 >> 8) & 0xFFu);
         v_row[2] = uchar((packed24 >> 16) & 0xFFu);
@@ -689,6 +745,7 @@ kernel void inkling_attn_decode_f16(
     device const float * sinks [[buffer(5)]],
     device const float4 * gate [[buffer(6)]],
     device float4 * out [[buffer(7)]],
+    device const uint * page_table [[buffer(8)]],
     uint head [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
@@ -706,8 +763,17 @@ kernel void inkling_attn_decode_f16(
     float4 acc_sg = float4(0.0f);
 
     for (uint t = t_start + sg; t <= p.pos; t += 4u) {
-        const uint phys_t = p.is_swa ? (t & 1023u) : t;
-        const float4 k_val = float4(k_head[phys_t * 32u + lane]);
+        float4 k_val;
+        float4 v_val;
+        if (p.is_swa != 0u) {
+            const uint phys_t = t & 1023u;
+            k_val = float4(k_head[phys_t * 32u + lane]);
+            v_val = float4(v_head[phys_t * 32u + lane]);
+        } else {
+            const ulong off = paged_kv_row(page_table, p.global_idx, kv_head, t) * 32ul + ulong(lane);
+            k_val = float4(k_cache[off]);
+            v_val = float4(v_cache[off]);
+        }
         const float qk = simd_sum(dot(q_val, k_val));
         const uint dist = p.pos - t;
         const float bias = (dist < 1024u) ? rel_h[dist] : 0.0f;
@@ -716,7 +782,6 @@ kernel void inkling_attn_decode_f16(
         const float new_m = (l_sg == 0.0f) ? logit : max(m_sg, logit);
         const float alpha = (l_sg == 0.0f) ? 0.0f : exp(m_sg - new_m);
         const float prob = exp(logit - new_m);
-        const float4 v_val = float4(v_head[phys_t * 32u + lane]);
         acc_sg = fma(float4(prob), v_val, acc_sg * alpha);
         l_sg = l_sg * alpha + prob;
         m_sg = new_m;
@@ -764,6 +829,7 @@ kernel void inkling_attn_decode_turbo(
     device const float * sinks [[buffer(6)]],
     device const float4 * gate [[buffer(7)]],
     device float4 * out [[buffer(8)]],
+    device const uint * page_table [[buffer(9)]],
     uint head [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]],
@@ -776,7 +842,6 @@ kernel void inkling_attn_decode_turbo(
     const uint kv_head = head / 3u;
     const float4 q_val = q[head * 32u + lane] * p.scale;
     const float sink_h = sinks[head];
-    const uint base_row = kv_head * p.capacity;
     device const float * rel_h = rel_table + head * 1024u;
 
     float m_sg = -1.0e30f;
@@ -784,8 +849,8 @@ kernel void inkling_attn_decode_turbo(
     float4 acc_sg = float4(0.0f);
 
     for (uint t = sg; t <= p.pos; t += 4u) {
-        const uint row_idx = base_row + t;
-        const float4 k_val = decode_k_q8(k_cache_q8 + row_idx * 4u, lane);
+        const ulong row_idx = paged_kv_row(page_table, p.global_idx, kv_head, t);
+        const float4 k_val = decode_k_q8(k_cache_q8 + row_idx * 4ul, lane);
         const float qk = simd_sum(dot(q_val, k_val));
         const uint dist = p.pos - t;
         const float bias = (dist < 1024u) ? rel_h[dist] : 0.0f;
@@ -794,7 +859,7 @@ kernel void inkling_attn_decode_turbo(
         const float new_m = (l_sg == 0.0f) ? logit : max(m_sg, logit);
         const float alpha = (l_sg == 0.0f) ? 0.0f : exp(m_sg - new_m);
         const float prob = exp(logit - new_m);
-        const float4 v_val = decode_v_turbo3(v_cache_t3 + row_idx * 48u, float(v_scales_t3[row_idx]), s_c, lane);
+        const float4 v_val = decode_v_turbo3(v_cache_t3 + row_idx * 48ul, float(v_scales_t3[row_idx]), s_c, lane);
         acc_sg = fma(float4(prob), v_val, acc_sg * alpha);
         l_sg = l_sg * alpha + prob;
         m_sg = new_m;
@@ -843,6 +908,7 @@ kernel void inkling_attn_split_f16(
     device float * split_m [[buffer(6)]],
     device float * split_l [[buffer(7)]],
     device float4 * split_acc [[buffer(8)]],
+    device const uint * page_table [[buffer(9)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
@@ -867,8 +933,17 @@ kernel void inkling_attn_split_f16(
     float4 acc_sg = float4(0.0f);
 
     for (uint t = t0 + sg; t < t1; t += 4u) {
-        const uint phys_t = p.is_swa ? (t & 1023u) : t;
-        const float4 k_val = float4(k_head[phys_t * 32u + lane]);
+        float4 k_val;
+        float4 v_val;
+        if (p.is_swa != 0u) {
+            const uint phys_t = t & 1023u;
+            k_val = float4(k_head[phys_t * 32u + lane]);
+            v_val = float4(v_head[phys_t * 32u + lane]);
+        } else {
+            const ulong off = paged_kv_row(page_table, p.global_idx, kv_head, t) * 32ul + ulong(lane);
+            k_val = float4(k_cache[off]);
+            v_val = float4(v_cache[off]);
+        }
         const float qk = simd_sum(dot(q_val, k_val));
         const uint dist = p.pos - t;
         const float bias = (dist < 1024u) ? rel_h[dist] : 0.0f;
@@ -877,7 +952,6 @@ kernel void inkling_attn_split_f16(
         const float new_m = (l_sg == 0.0f) ? logit : max(m_sg, logit);
         const float alpha = (l_sg == 0.0f) ? 0.0f : exp(m_sg - new_m);
         const float prob = exp(logit - new_m);
-        const float4 v_val = float4(v_head[phys_t * 32u + lane]);
         acc_sg = fma(float4(prob), v_val, acc_sg * alpha);
         l_sg = l_sg * alpha + prob;
         m_sg = new_m;
@@ -933,6 +1007,7 @@ kernel void inkling_attn_split_turbo(
     device float * split_m [[buffer(7)]],
     device float * split_l [[buffer(8)]],
     device float4 * split_acc [[buffer(9)]],
+    device const uint * page_table [[buffer(10)]],
     uint2 tgp [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]],
@@ -952,7 +1027,6 @@ kernel void inkling_attn_split_turbo(
     const uint kv_head = head / 3u;
     const float4 q_val = q[head * 32u + lane] * p.scale;
     const float sink_h = sinks[head];
-    const uint base_row = kv_head * p.capacity;
     device const float * rel_h = rel_table + head * 1024u;
 
     float m_sg = -1.0e30f;
@@ -960,8 +1034,8 @@ kernel void inkling_attn_split_turbo(
     float4 acc_sg = float4(0.0f);
 
     for (uint t = t0 + sg; t < t1; t += 4u) {
-        const uint row_idx = base_row + t;
-        const float4 k_val = decode_k_q8(k_cache_q8 + row_idx * 4u, lane);
+        const ulong row_idx = paged_kv_row(page_table, p.global_idx, kv_head, t);
+        const float4 k_val = decode_k_q8(k_cache_q8 + row_idx * 4ul, lane);
         const float qk = simd_sum(dot(q_val, k_val));
         const uint dist = p.pos - t;
         const float bias = (dist < 1024u) ? rel_h[dist] : 0.0f;
@@ -970,7 +1044,7 @@ kernel void inkling_attn_split_turbo(
         const float new_m = (l_sg == 0.0f) ? logit : max(m_sg, logit);
         const float alpha = (l_sg == 0.0f) ? 0.0f : exp(m_sg - new_m);
         const float prob = exp(logit - new_m);
-        const float4 v_val = decode_v_turbo3(v_cache_t3 + row_idx * 48u, float(v_scales_t3[row_idx]), s_c, lane);
+        const float4 v_val = decode_v_turbo3(v_cache_t3 + row_idx * 48ul, float(v_scales_t3[row_idx]), s_c, lane);
         acc_sg = fma(float4(prob), v_val, acc_sg * alpha);
         l_sg = l_sg * alpha + prob;
         m_sg = new_m;
